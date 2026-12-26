@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B Multi-Turn Agentic Code Audit Benchmark
 
-Empirical primary-source validation evaluating whether open-weight `Qwen/Qwen4-35B-A3B` served via vLLM on Colab GPUs can serve as the primary multi-turn agentic code-auditing engine behind `colab-worker`, keeping a frontier model for single-pass final signoff. All calibration data below was collected on read-only `git archive` snapshots with unmodified downstream multi-pass workflows.
+Empirical primary-source validation evaluating open-weight `Qwen/Qwen4-35B-A3B` served via vLLM on Colab GPUs as a multi-turn agentic worker model behind `colab-worker`. Downstream review and signoff workflow policies remain the caller's concern. All calibration data below was collected on read-only `git archive` snapshots with unmodified downstream multi-pass workflows.
 
 ## 1. Hardware, Software Stack, and Serving Telemetry
 
@@ -30,7 +30,7 @@ Empirical primary-source validation evaluating whether open-weight `Qwen/Qwen4-3
 
 Across 8 runs (`qwen4-low`, legacy `qwen4-med`, `qwen4-high`, `qwen4-xhigh`), all runs terminated cleanly with `8/8 finish_reason="stop"` and zero truncation (up to `84,814` reasoning chars / `28,654` completion tokens). All tiers passed Markdown link edge case T2 and T1-Q1, **but all 4 tiers failed T1-Q2** (CommonMark §6.1 literal backslash inside a code span: `` `a\` ``).
 
-**Implication**: Multi-turn reasoning depth does not eliminate base-model specification-memorization blind spots. Retaining an independent single-pass frontier model for final signoff remains mandatory.
+**Implication**: Multi-turn reasoning depth does not eliminate base-model specification-memorization blind spots on Qwen4-35B-A3B; callers running spec-sensitive workflows should account for this base-model boundary in their own verification strategy.
 
 ## 4. Gate 4 Short-Context and Long-Context Concurrency Sweeps
 
@@ -61,7 +61,7 @@ Across 8 runs (`qwen4-low`, legacy `qwen4-med`, `qwen4-high`, `qwen4-xhigh`), al
 - `vllm:prefix_cache_hits_total`
 - `vllm:prefix_cache_queries_total`
 
-These exact metric names and the linear KV saturation curve justify gating adaptive admission at `vllm:kv_cache_usage_perc < 0.80` and `vllm:num_requests_waiting == 0` (see ADR-0003).
+These exact metric names and the linear KV saturation curve support gating adaptive admission provisionally at `vllm:kv_cache_usage_perc < 0.80` and `vllm:num_requests_waiting == 0` (provisional pending Target 3 scoring; see ADR-0003).
 
 ## 5. Multi-Turn Full-Repo Pareto Calibration (Targets 1 & 2, 861 Clean Turns)
 
@@ -93,7 +93,7 @@ Calibration used read-only full-repo snapshots with uniform Preset across all op
 
 *(Total clean turns across calibration sets: `168 + 193 + 500 = 861`; aborted Target 2 `max_turns=35` run excluded.)*
 
-Based on Target 2 clean `xhigh` peaking at `50` turns (`P2 OP-2`) and `41` turns (`P3 OP-2`), the default safety ceiling is raised to **`max_turns = 80`** (with a `[TURN_BUDGET_NOTICE]` prompt injected in the final 5 turns).
+Based on Target 2 clean `xhigh` peaking at `50` turns (`P2 OP-2`) and `41` turns (`P3 OP-2`), the provisional default safety ceiling is set to **`max_turns = 80`** (with a `[TURN_BUDGET_NOTICE]` prompt injected in the final 5 turns); both `max_turns = 80` and adaptive concurrency thresholds remain provisional pending Target 3 scoring.
 
 ## 6. Harness Failure Modes and Fixes (Negative Results)
 
@@ -110,4 +110,4 @@ Based on Target 2 clean `xhigh` peaking at `50` turns (`P2 OP-2`) and `41` turns
 
 - **Target**: `cogprism @ e2418db` (`v3.1.1`, 53 files / `1,659.2 KB`, multi-shard `M >= 2`).
 - **Tiers Under Evaluation**: Frozen candidate `qwen4-high` (`16384`) and `qwen4-xhigh` (`24576`) vs historical `Hydrogen High` R9–R13 audit ledgers (`v3.1.2` diff `59edf7e`).
-- **Status**: Pending completion. Final `profiles/qwen4-35b-a3b/presets.json` values and adaptive concurrency defaults will be locked after Target 3 scoring is appended here.
+- **Status**: Pending completion. Final `profiles/qwen4-35b-a3b/presets.json` values, `max_turns = 80`, and adaptive concurrency thresholds are provisional and will be locked after Target 3 scoring is appended here.
