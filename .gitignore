@@ -1,0 +1,25 @@
+# Local tickets, scratch artifacts, and session state
+.scratch/
+
+# Python environments and caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# Secrets, local env overrides, and profiles
+.env
+.env.*
+*.env.local
+.colab-profiles/
+
+# Archives and binary caches
+*.tar.gz
+*.tar.zst
+
+# OS metadata
+.DS_Store
+Thumbs.db
