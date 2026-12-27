@@ -615,7 +615,10 @@ async def run_worker(
         nonlocal finish_unwrapped, loop_detected
 
         preset_spec = active_client.registry.get_preset(preset)
-        echo_reasoning = bool(preset_spec.extra_body.get("echo_reasoning", False))
+        echo_reasoning = bool(
+            getattr(preset_spec, "echo_reasoning", False)
+            or preset_spec.extra_body.get("echo_reasoning", False)
+        )
 
         model_info = await active_client.detect_model_info()
         max_model_len = model_info.max_model_len

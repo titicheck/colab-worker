@@ -1,0 +1,67 @@
+{
+  "_profile": "qwen4-35b-a3b",
+  "_calibration_ref": "docs/research/01-qwen4-multiturn-benchmark.md#8-master-parameter-calibration-ledger-verified-vs-unverified",
+  "presets": {
+    "qwen4-none": {
+      "reasoning_effort": "none",
+      "thinking_token_budget": null,
+      "max_tokens": 4096,
+      "echo_reasoning": false,
+      "temperature": 0.7,
+      "top_p": 0.8,
+      "top_k": 20,
+      "presence_penalty": 1.5,
+      "extra_body": {
+        "chat_template_kwargs": {
+          "preserve_thinking": false
+        }
+      },
+      "_status": "[VERIFIED]"
+    },
+    "qwen4-low": {
+      "reasoning_effort": "low",
+      "thinking_token_budget": 6144,
+      "max_tokens": 14336,
+      "echo_reasoning": true,
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "extra_body": {
+        "chat_template_kwargs": {
+          "preserve_thinking": true
+        }
+      },
+      "_status": "[VERIFIED]"
+    },
+    "qwen4-high": {
+      "reasoning_effort": "high",
+      "thinking_token_budget": 16384,
+      "max_tokens": 32768,
+      "echo_reasoning": true,
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "extra_body": {
+        "chat_template_kwargs": {
+          "preserve_thinking": true
+        }
+      },
+      "_status": "thinking_token_budget=16384 [VERIFIED]; max_tokens=32768 (+16K body reserve) [UNVERIFIED] (28672 tested [VERIFIED]) — see docs/research/01-qwen4-multiturn-benchmark.md §8"
+    },
+    "qwen4-xhigh": {
+      "reasoning_effort": "xhigh",
+      "thinking_token_budget": 24576,
+      "max_tokens": 40960,
+      "echo_reasoning": true,
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "extra_body": {
+        "chat_template_kwargs": {
+          "preserve_thinking": true
+        }
+      },
+      "_status": "thinking_token_budget=24576 [VERIFIED]; max_tokens=40960 (+16K body reserve) [UNVERIFIED] (36864 tested [VERIFIED]) — see docs/research/01-qwen4-multiturn-benchmark.md §8"
+    }
+  }
+}

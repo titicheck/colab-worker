@@ -46,6 +46,7 @@ class PresetSpec:
     top_p: float | None = None
     top_k: int | None = None
     presence_penalty: float | None = None
+    echo_reasoning: bool = False
     extra_body: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -58,6 +59,7 @@ class PresetSpec:
             "top_p",
             "top_k",
             "presence_penalty",
+            "echo_reasoning",
             "extra_body",
         }
         extra = dict(data.get("extra_body") or {})
@@ -73,6 +75,7 @@ class PresetSpec:
             top_p=data.get("top_p"),
             top_k=data.get("top_k"),
             presence_penalty=data.get("presence_penalty"),
+            echo_reasoning=bool(data.get("echo_reasoning", False)),
             extra_body=extra,
         )
 
@@ -85,6 +88,7 @@ class PresetSpec:
             "top_p": self.top_p,
             "top_k": self.top_k,
             "presence_penalty": self.presence_penalty,
+            "echo_reasoning": self.echo_reasoning,
             "extra_body": dict(self.extra_body),
         }
         data.update(override)

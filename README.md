@@ -28,37 +28,47 @@ Key design properties:
 - **Lean dependencies & zero private coupling**: Standard leaf dependencies (`openai`/`httpx`, `jsonschema`, official `mcp` Python SDK, system `ripgrep`), Claude/Codex 6 built-in primitives under explicit Permission Modes (`read_only`, `verify`, `coding`), and `eager`/`lazy` Tool Loading Modes.
 - **Lightweight Git tree**: Compile caches live exclusively as GitHub Releases Assets keyed by a multi-dimensional Compile Cache Key—never committed to Git.
 
-## Planned Repository Structure
+## Repository Structure
 
 ```text
 colab-worker/
 ├── AGENTS.md
 ├── GLOSSARY.md
-├── pyproject.toml                   # Planned (Phase 1)
-├── profiles/                        # Planned (Phase 1): model × hardware configs
+├── pyproject.toml                   # Lean leaf deps: openai / httpx, jsonschema, mcp
+├── profiles/                        # Model × hardware declarative configs
 │   └── qwen4-35b-a3b/
-│       ├── presets.json
-│       ├── a100-40g.env
-│       ├── h100-80g.env
-│       └── g4-96g.env
-├── server/                          # Planned (Phase 1): serve_vllm.sh, cache_sync.sh
+│       ├── presets.json             # 4 native tiers (none / low / high / xhigh)
+│       ├── a100-40g.env             # [VERIFIED] A100 40GB AWQ-W4A16 profile
+│       ├── h100-80g.env             # [UNVERIFIED] H100 80GB FP8 profile
+│       └── g4-96g.env               # [UNVERIFIED] G4 96GB FP8 + NVFP4 KV profile
+├── server/                          # serve_vllm.sh, cache_sync.sh (Release compile caches)
 ├── src/colab_worker/
-│   ├── core/                        # Planned (Phase 1): client, context, schema, trajectory, worker, tools/
-│   ├── mechanisms/                  # Planned (Phase 1): dispatch.py, workflow.py
+│   ├── __main__.py                  # python -m colab_worker entry point
+│   ├── core/                        # client, context, schema, trajectory, worker, tools/
+│   ├── mechanisms/                  # dispatch.py, workflow.py
 │   ├── ops/                         # Planned (Phase 2): colab_runtime.py, tunnel.py, remote_jobs.py
 │   └── interfaces/                  # cli.py (Phase 1), mcp_server.py (Phase 2)
-├── tests/                           # Planned (Phase 1 & 2)
+├── tests/                           # Zero-CU offline unit + mock OpenAI + workflow + MCP tests
 └── docs/
     ├── agents/                      # Repository conventions
     ├── adr/                         # Accepted architectural decisions
-    └── research/                    # Primary-source benchmarks & negative results
+    └── research/                    # Primary-source benchmarks & calibration ledger (§8)
+```
+
+## Quick Start (CLI)
+
+```bash
+cw presets --json
+cw cache key --profile-env profiles/qwen4-35b-a3b/a100-40g.env
+cw run --base-url http://127.0.0.1:8000/v1 --target-root . --preset qwen4-high --prompt "Summarize this repo"
+cw workflow --base-url http://127.0.0.1:8000/v1 --target-root . --preset qwen4-high --script-file flow.py
 ```
 
 ## Roadmap
 
-- **Phase 0 (current)**: Governance template, `GLOSSARY.md`, ADRs, and Qwen4 calibration research baseline.
-- **Phase 1**: `profiles/`, `server/`, complete `core/` (including `tools/registry.py`, `builtins.py`, `mcp_bridge.py`), `mechanisms/` (`dispatch.py`, `workflow.py`), `interfaces/cli.py`, and offline test suite (after Target 3 blind validation locks final `qwen4-35b-a3b` Presets).
-- **Phase 2**: `ops/` (sequential multi-account failover, single-flight session lock, tunnel & detached `nohup` job manager) and `interfaces/mcp_server.py` (async multi-client MCP server).
+- **Phase 0 (done)**: Governance template, `GLOSSARY.md`, ADRs, and Qwen4 calibration research baseline.
+- **Phase 1 (done)**: `profiles/`, `server/`, complete `core/` (including `tools/registry.py`, `builtins.py`, `mcp_bridge.py`), `mechanisms/` (`dispatch.py`, `workflow.py`), `interfaces/cli.py`, and offline test suite.
+- **Phase 2 (planned)**: `ops/` (sequential multi-account failover, single-flight session lock, tunnel & detached `nohup` job manager) and `interfaces/mcp_server.py` (async multi-client MCP server).
 
 ## Documentation
 
