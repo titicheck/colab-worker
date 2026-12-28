@@ -5,15 +5,17 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from colab_worker.core.client import InferenceClient, ProfileRegistry
+from colab_worker.core.tools.builtins import ProcessTracker
 from colab_worker.core.tools.registry import PermissionMode, ToolRegistry
 from colab_worker.core.trajectory import TrajectoryWriter, summarize_workers
 from colab_worker.core.worker import (
     AdaptiveConcurrencyController,
+    RuntimeHooks,
     WorkerPolicy,
     WorkerResult,
     get_concurrency_controller,
@@ -65,6 +67,8 @@ async def dispatch_one(
     trajectory_writer: TrajectoryWriter | None = None,
     api_key: str | None = None,
     model: str | None = None,
+    hooks: RuntimeHooks | None = None,
+    initial_messages: Sequence[dict[str, Any]] | None = None,
 ) -> WorkerResult:
     """Dispatch a single task through ``core.worker.run_worker``."""
     active_controller = (
@@ -105,6 +109,8 @@ async def dispatch_one(
             trajectory_writer=active_writer,
             api_key=api_key,
             model=model,
+            hooks=hooks,
+            initial_messages=initial_messages,
         )
     finally:
         if owns_writer and active_writer is not None:
@@ -129,6 +135,7 @@ async def dispatch_many(
     trajectory_writer: TrajectoryWriter | None = None,
     api_key: str | None = None,
     model: str | None = None,
+    hooks: RuntimeHooks | None = None,
 ) -> DispatchResult:
     """Concurrently fan out ``tasks`` through one shared concurrency controller.
 
@@ -154,6 +161,14 @@ async def dispatch_many(
         if owns_writer and trajectory_path is not None
         else trajectory_writer
     )
+
+    base_hooks = hooks or RuntimeHooks()
+    shared_tracker = (
+        base_hooks.process_tracker
+        if base_hooks.process_tracker is not None
+        else ProcessTracker()
+    )
+    effective_hooks = replace(base_hooks, process_tracker=shared_tracker)
 
     try:
         if not tasks:
@@ -188,6 +203,7 @@ async def dispatch_many(
                     trajectory_writer=active_writer,
                     api_key=api_key,
                     model=model,
+                    hooks=effective_hooks,
                 )
                 running.append(asyncio.create_task(coro))
 
@@ -204,6 +220,7 @@ async def dispatch_many(
                         break
 
             if first_exc is not None:
+                shared_tracker.kill_all()
                 for task in pending:
                     task.cancel()
                 if pending:
@@ -218,6 +235,7 @@ async def dispatch_many(
                 elapsed_s=time.monotonic() - started,
             )
         except BaseException:
+            shared_tracker.kill_all()
             remaining = [task for task in running if not task.done()]
             for task in remaining:
                 task.cancel()

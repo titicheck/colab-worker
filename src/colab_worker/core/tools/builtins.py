@@ -8,15 +8,24 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import NoReturn
+from typing import Literal, NoReturn
 
 from colab_worker.core.tools.registry import (
     ALL_PERMISSION_MODES,
     PermissionMode,
     ToolRegistry,
     ToolSpec,
+)
+
+ShellMode = Literal["auto", "bash", "powershell"]
+ALL_SHELL_MODES: frozenset[ShellMode] = frozenset({"auto", "bash", "powershell"})
+DEFAULT_SHELL_MODE: ShellMode = "auto"
+_PS_UTF8_PREFIX = (
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+    "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
 )
 
 MAX_READ_LINES = 800  # [VERIFIED]
@@ -294,6 +303,50 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
+class ProcessTracker:
+    """Thread-safe job-scoped tracker enabling immediate subprocess-tree cancellation."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._active: set[subprocess.Popen[bytes]] = set()
+
+    @property
+    def is_cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
+    @property
+    def active_count(self) -> int:
+        with self._lock:
+            return len(self._active)
+
+    def register(self, proc: subprocess.Popen[bytes]) -> bool:
+        with self._lock:
+            if self._cancelled:
+                should_kill = True
+            else:
+                self._active.add(proc)
+                should_kill = False
+        if should_kill:
+            _kill_process_tree(proc)
+            return False
+        return True
+
+    def unregister(self, proc: subprocess.Popen[bytes]) -> None:
+        with self._lock:
+            self._active.discard(proc)
+
+    def kill_all(self) -> int:
+        with self._lock:
+            self._cancelled = True
+            procs = list(self._active)
+            self._active.clear()
+        for proc in procs:
+            _kill_process_tree(proc)
+        return len(procs)
+
+
 def _run_subprocess_sync(
     args: list[str] | str,
     *,
@@ -301,7 +354,11 @@ def _run_subprocess_sync(
     timeout_s: float,
     env: Mapping[str, str] | None = None,
     shell: bool = False,
+    tracker: ProcessTracker | None = None,
 ) -> tuple[int, bytes, bytes, bool]:
+    if tracker is not None and tracker.is_cancelled:
+        return -1, b"", b"Process cancelled.", False
+
     popen_kwargs: dict[str, object] = {
         "cwd": str(cwd),
         "stdout": subprocess.PIPE,
@@ -316,8 +373,17 @@ def _run_subprocess_sync(
         popen_kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(args, **popen_kwargs)  # type: ignore[arg-type,call-overload]
+    if tracker is not None and not tracker.register(proc):
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        return -1, b"", b"Process cancelled.", False
+
     try:
         stdout, stderr = proc.communicate(timeout=timeout_s)
+        if tracker is not None and tracker.is_cancelled:
+            return -1, stdout or b"", stderr or b"Process cancelled.", False
         return proc.returncode, stdout or b"", stderr or b"", False
     except subprocess.TimeoutExpired:
         _kill_process_tree(proc)
@@ -326,6 +392,9 @@ def _run_subprocess_sync(
         except subprocess.TimeoutExpired:
             stdout, stderr = b"", b""
         return -1, stdout or b"", stderr or b"", True
+    finally:
+        if tracker is not None:
+            tracker.unregister(proc)
 
 
 def _format_process_output(
@@ -415,6 +484,33 @@ def _resolve_windows_bash() -> str | None:
     return None
 
 
+def _resolve_windows_powershell() -> str | None:
+    """Locate Windows PowerShell 5.1 (never cmd.exe)."""
+    which_ps = shutil.which("powershell.exe") or shutil.which("powershell")
+    if which_ps and os.path.isfile(which_ps):
+        return which_ps
+    windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or r"C:\Windows"
+    candidate = Path(windir) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if candidate.is_file():
+        return str(candidate)
+    return None
+
+
+def _resolve_shell_mode(shell_mode: ShellMode | None) -> ShellMode:
+    if shell_mode is None:
+        raw = os.environ.get("COLAB_WORKER_SHELL", "").strip().lower()
+        if not raw:
+            return DEFAULT_SHELL_MODE
+        candidate = raw
+    else:
+        candidate = str(shell_mode).strip().lower()
+    if candidate not in ALL_SHELL_MODES:
+        raise ValueError(
+            f"Invalid shell_mode {candidate!r}; expected one of {sorted(ALL_SHELL_MODES)}."
+        )
+    return candidate  # type: ignore[return-value]
+
+
 def _is_windowsapps_dir(entry: str) -> bool:
     """Return True when ``entry`` refers to the Microsoft Store WindowsApps alias directory."""
     norm = entry.strip().strip('"').replace("/", "\\").lower()
@@ -480,6 +576,8 @@ def _build_bash_env(
         if using_git_bash:
             env["MSYS_NO_PATHCONV"] = "1"
             env["MSYS2_ARG_CONV_EXCL"] = "*"
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
     return env
 
 
@@ -528,19 +626,25 @@ def register_builtin_tools(
     *,
     include_batch_search_alias: bool = False,
     rg_binary: str | None = None,
+    shell_mode: ShellMode | None = None,
+    process_tracker: ProcessTracker | None = None,
 ) -> PathJail:
     """Register Claude/Codex standard built-in tools into ``registry``.
 
-    Returns the ``PathJail`` instance shared by the registered tools.
+    Splits ``read_jail`` (primary + extra reference roots) from ``write_jail``
+    (strictly ``allowed_roots[0]``) so extra cross-directory reference roots
+    cannot be mutated. Returns ``read_jail``.
     """
-    jail = PathJail(allowed_roots)
+    read_jail = PathJail(allowed_roots)
+    write_jail = PathJail([allowed_roots[0]])
+    effective_shell_mode = _resolve_shell_mode(shell_mode)
 
     def read_file(
         path: str,
         start_line: int | None = None,
         end_line: int | None = None,
     ) -> str:
-        target = jail.resolve(path, prefer_existing=True)
+        target = read_jail.resolve(path, prefer_existing=True)
         if not target.exists():
             raise FileNotFoundError(f"File not found: '{path}'.")
         if target.is_dir():
@@ -601,10 +705,10 @@ def register_builtin_tools(
         max_bytes: int = MAX_SEARCH_BYTES,
     ) -> str:
         rg_bin = _require_rg(rg_binary)
-        target = jail.resolve(path, prefer_existing=True)
+        target = read_jail.resolve(path, prefer_existing=True)
         if not target.exists():
             raise FileNotFoundError(f"Search path not found: '{path}'.")
-        root = jail.root_for(target)
+        root = read_jail.root_for(target)
         rel_target = os.path.relpath(str(target), str(root))
 
         argv = [rg_bin, "--line-number", "--no-heading", "--color", "never"]
@@ -622,6 +726,7 @@ def register_builtin_tools(
             cwd=root,
             timeout_s=DEFAULT_BASH_TIMEOUT_S,
             shell=False,
+            tracker=process_tracker,
         )
         if timed_out:
             return f"grep timed out after {DEFAULT_BASH_TIMEOUT_S:.1f}s."
@@ -640,10 +745,10 @@ def register_builtin_tools(
         max_bytes: int = MAX_SEARCH_BYTES,
     ) -> str:
         rg_bin = _require_rg(rg_binary)
-        target = jail.resolve(path, prefer_existing=True)
+        target = read_jail.resolve(path, prefer_existing=True)
         if not target.exists():
             raise FileNotFoundError(f"Glob path not found: '{path}'.")
-        root = jail.root_for(target)
+        root = read_jail.root_for(target)
         rel_target = os.path.relpath(str(target), str(root))
 
         argv = [rg_bin, "--files", "--color", "never"]
@@ -657,6 +762,7 @@ def register_builtin_tools(
             cwd=root,
             timeout_s=DEFAULT_BASH_TIMEOUT_S,
             shell=False,
+            tracker=process_tracker,
         )
         if timed_out:
             return f"glob timed out after {DEFAULT_BASH_TIMEOUT_S:.1f}s."
@@ -680,6 +786,7 @@ def register_builtin_tools(
             timeout_s=timeout_s,
             env=build_sanitized_git_env(),
             shell=False,
+            tracker=process_tracker,
         )
         return _format_process_output(rc, stdout, stderr, timed_out, timeout_s, MAX_BASH_OUTPUT_BYTES)
 
@@ -689,7 +796,7 @@ def register_builtin_tools(
         timeout_s: float = DEFAULT_BASH_TIMEOUT_S,
     ) -> str:
         clamped_timeout = max(1.0, min(float(timeout_s), MAX_BASH_TIMEOUT_S))
-        target_cwd = jail.resolve(cwd if cwd is not None else ".", prefer_existing=True)
+        target_cwd = read_jail.resolve(cwd if cwd is not None else ".", prefer_existing=True)
         if not target_cwd.exists() or not target_cwd.is_dir():
             raise NotADirectoryError(f"Working directory does not exist or is not a directory: '{cwd}'.")
 
@@ -707,8 +814,10 @@ def register_builtin_tools(
             return await run_readonly_git(argv, target_cwd, clamped_timeout)
 
         if os.name == "nt":
-            win_bash = _resolve_windows_bash()
-            if win_bash:
+            if effective_shell_mode == "bash":
+                win_bash = _resolve_windows_bash()
+                if not win_bash:
+                    raise FileNotFoundError("Git Bash not found on host (shell_mode='bash').")
                 rc, stdout, stderr, timed_out = await asyncio.to_thread(
                     _run_subprocess_sync,
                     [win_bash, "-c", command],
@@ -716,35 +825,95 @@ def register_builtin_tools(
                     timeout_s=clamped_timeout,
                     env=_build_bash_env(using_git_bash=True),
                     shell=False,
+                    tracker=process_tracker,
                 )
-                return _format_process_output(
-                    rc, stdout, stderr, timed_out, clamped_timeout, MAX_BASH_OUTPUT_BYTES
+            elif effective_shell_mode == "powershell":
+                ps_bin = _resolve_windows_powershell()
+                if not ps_bin:
+                    raise FileNotFoundError("Windows PowerShell not found on host (shell_mode='powershell').")
+                rc, stdout, stderr, timed_out = await asyncio.to_thread(
+                    _run_subprocess_sync,
+                    [ps_bin, "-NoProfile", "-NonInteractive", "-Command", _PS_UTF8_PREFIX + command],
+                    cwd=target_cwd,
+                    timeout_s=clamped_timeout,
+                    env=_build_bash_env(using_git_bash=False),
+                    shell=False,
+                    tracker=process_tracker,
                 )
-            rc, stdout, stderr, timed_out = await asyncio.to_thread(
-                _run_subprocess_sync,
-                command,
-                cwd=target_cwd,
-                timeout_s=clamped_timeout,
-                env=_build_bash_env(using_git_bash=False),
-                shell=True,
-            )
+            else:
+                win_bash = _resolve_windows_bash()
+                if win_bash:
+                    rc, stdout, stderr, timed_out = await asyncio.to_thread(
+                        _run_subprocess_sync,
+                        [win_bash, "-c", command],
+                        cwd=target_cwd,
+                        timeout_s=clamped_timeout,
+                        env=_build_bash_env(using_git_bash=True),
+                        shell=False,
+                        tracker=process_tracker,
+                    )
+                else:
+                    ps_bin = _resolve_windows_powershell()
+                    if not ps_bin:
+                        raise FileNotFoundError(
+                            "Neither Git Bash nor Windows PowerShell was found on host."
+                        )
+                    rc, stdout, stderr, timed_out = await asyncio.to_thread(
+                        _run_subprocess_sync,
+                        [ps_bin, "-NoProfile", "-NonInteractive", "-Command", _PS_UTF8_PREFIX + command],
+                        cwd=target_cwd,
+                        timeout_s=clamped_timeout,
+                        env=_build_bash_env(using_git_bash=False),
+                        shell=False,
+                        tracker=process_tracker,
+                    )
             return _format_process_output(
                 rc, stdout, stderr, timed_out, clamped_timeout, MAX_BASH_OUTPUT_BYTES
             )
 
-        rc, stdout, stderr, timed_out = await asyncio.to_thread(
-            _run_subprocess_sync,
-            command,
-            cwd=target_cwd,
-            timeout_s=clamped_timeout,
-            shell=True,
-        )
+        if effective_shell_mode == "powershell":
+            pwsh_bin = shutil.which("pwsh") or shutil.which("powershell")
+            if not pwsh_bin:
+                raise FileNotFoundError("PowerShell ('pwsh') not found on host (shell_mode='powershell').")
+            rc, stdout, stderr, timed_out = await asyncio.to_thread(
+                _run_subprocess_sync,
+                [pwsh_bin, "-NoProfile", "-NonInteractive", "-Command", command],
+                cwd=target_cwd,
+                timeout_s=clamped_timeout,
+                shell=False,
+                tracker=process_tracker,
+            )
+        else:
+            bash_bin = shutil.which("bash")
+            if bash_bin:
+                rc, stdout, stderr, timed_out = await asyncio.to_thread(
+                    _run_subprocess_sync,
+                    [bash_bin, "-c", command],
+                    cwd=target_cwd,
+                    timeout_s=clamped_timeout,
+                    shell=False,
+                    tracker=process_tracker,
+                )
+            else:
+                rc, stdout, stderr, timed_out = await asyncio.to_thread(
+                    _run_subprocess_sync,
+                    command,
+                    cwd=target_cwd,
+                    timeout_s=clamped_timeout,
+                    shell=True,
+                    tracker=process_tracker,
+                )
         return _format_process_output(rc, stdout, stderr, timed_out, clamped_timeout, MAX_BASH_OUTPUT_BYTES)
 
-    def edit_file(path: str, target: str, replacement: str) -> str:
+    def edit_file(
+        path: str,
+        target: str,
+        replacement: str,
+        replace_all: bool = False,
+    ) -> str:
         if not target:
             raise ValueError("edit_file target must be a non-empty string.")
-        file_path = jail.resolve(path, prefer_existing=True)
+        file_path = write_jail.resolve(path, prefer_existing=True)
         if not file_path.exists():
             raise FileNotFoundError(f"File not found: '{path}'.")
         if file_path.is_dir():
@@ -754,17 +923,23 @@ def register_builtin_tools(
         count = content.count(target)
         if count == 0:
             raise ValueError(f"Target snippet not found in '{path}'.")
-        if count > 1:
-            raise ValueError(
-                f"Target snippet matched {count} locations in '{path}'; provide more surrounding context."
-            )
-        updated = content.replace(target, replacement, 1)
+        if replace_all:
+            updated = content.replace(target, replacement)
+            applied = count
+        else:
+            if count > 1:
+                raise ValueError(
+                    f"Target snippet matched {count} locations in '{path}'; "
+                    "provide more surrounding context or set replace_all=true."
+                )
+            updated = content.replace(target, replacement, 1)
+            applied = 1
         with file_path.open("w", encoding="utf-8", newline="") as handle:
             handle.write(updated)
-        return f"Updated '{path}' (1 replacement)."
+        return f"Updated '{path}' ({applied} replacement{'s' if applied != 1 else ''})."
 
     def write_file(path: str, content: str, overwrite: bool = False) -> str:
-        file_path = jail.resolve(path, prefer_existing=False)
+        file_path = write_jail.resolve(path, prefer_existing=False)
         if file_path.exists() and not overwrite:
             raise FileExistsError(f"File already exists: '{path}' (set overwrite=true to replace).")
         if file_path.exists() and file_path.is_dir():
@@ -779,10 +954,10 @@ def register_builtin_tools(
         cwd: str | None = None,
         maxBytes: int = MAX_SEARCH_BYTES,
     ) -> str:
-        base_cwd = jail.resolve(cwd if cwd is not None else ".", prefer_existing=True)
+        base_cwd = read_jail.resolve(cwd if cwd is not None else ".", prefer_existing=True)
         if not base_cwd.exists() or not base_cwd.is_dir():
             raise NotADirectoryError(f"Search cwd not found or not a directory: '{cwd}'.")
-        base_root = jail.root_for(base_cwd)
+        base_root = read_jail.root_for(base_cwd)
         base_rel = os.path.relpath(str(base_cwd), str(base_root))
         cap = max(1, maxBytes)
 
@@ -814,11 +989,11 @@ def register_builtin_tools(
                 continue
 
             rg_bin = _require_rg(rg_binary)
-            target = jail.resolve(target_path, prefer_existing=True)
+            target = read_jail.resolve(target_path, prefer_existing=True)
             if not target.exists():
                 sections.append(f"{header}\n(path not found: {target_path})")
                 continue
-            root = jail.root_for(target)
+            root = read_jail.root_for(target)
             rel_target = os.path.relpath(str(target), str(root))
             argv = [rg_bin, "--line-number", "--no-heading", "--color", "never"]
             if mode == "text":
@@ -837,6 +1012,7 @@ def register_builtin_tools(
                 cwd=root,
                 timeout_s=DEFAULT_BASH_TIMEOUT_S,
                 shell=False,
+                tracker=process_tracker,
             )
             if timed_out:
                 result = f"(timed out after {DEFAULT_BASH_TIMEOUT_S:.1f}s)"
@@ -936,14 +1112,22 @@ def register_builtin_tools(
         )
     else:
         shell_hint = ""
-        if os.name == "nt":
+        if effective_shell_mode == "powershell":
+            shell_hint = (
+                " Uses PowerShell 5.1 (PowerShell syntax; UTF-8 output; use 'python' or 'py -3')."
+                if os.name == "nt"
+                else " Uses PowerShell (pwsh syntax)."
+            )
+        elif os.name == "nt":
             if _resolve_windows_bash():
                 shell_hint = (
                     " Uses Git Bash (POSIX shell syntax; use 'python' or 'py -3', not 'python3')."
                 )
+            elif effective_shell_mode == "bash":
+                shell_hint = " Requires Git Bash (shell_mode='bash'; not found on host)."
             else:
                 shell_hint = (
-                    " Uses Windows cmd.exe syntax (bash not found on host; use 'python' or 'py -3')."
+                    " Uses PowerShell 5.1 (bash not found on host; PowerShell syntax; UTF-8 output; use 'python' or 'py -3')."
                 )
         bash_description = f"Execute a shell command inside the jailed workspace cwd.{shell_hint}"
         bash_command_description = "Shell command to execute inside cwd."
@@ -983,6 +1167,7 @@ def register_builtin_tools(
                     "path": {"type": "string"},
                     "target": {"type": "string"},
                     "replacement": {"type": "string"},
+                    "replace_all": {"type": "boolean", "default": False},
                 },
                 "required": ["path", "target", "replacement"],
                 "additionalProperties": False,
@@ -1043,4 +1228,4 @@ def register_builtin_tools(
             )
         )
 
-    return jail
+    return read_jail

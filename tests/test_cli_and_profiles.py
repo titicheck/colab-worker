@@ -458,22 +458,25 @@ def test_cli_routing_and_module_help(
             "--schema-file",
             str(schema_file),
             "--permission-mode",
-            "verify",
+            "coding",
             "--batch-search-alias",
             "--trajectory",
             str(tmp_path / "traj.jsonl"),
             "--api-key",
             "k-test",
+            "--no-persist",
             "--json",
         ]
     )
     assert rc == 0
     run_out = json.loads(capsys.readouterr().out)
     assert run_out["status"] == "ok"
+    assert run_out["job_id"] is None
+    assert run_out["run_dir"] is None
     assert run_out["result"] == {"ok": True}
     assert captured_run["preset"] == "qwen4-high"
     assert captured_run["prompt"] == "audit this"
-    assert captured_run["permission_mode"] == "verify"
+    assert captured_run["permission_mode"] == "coding"
     assert captured_run["include_batch_search_alias"] is True
     assert captured_run["json_schema"] == {"type": "object", "properties": {"ok": {"type": "boolean"}}}
     assert captured_run["api_key"] == "k-test"
@@ -511,12 +514,15 @@ def test_cli_routing_and_module_help(
             '{"fast": "qwen4-low"}',
             "--permission-mode",
             "read_only",
+            "--no-persist",
             "--json",
         ]
     )
     assert rc == 0
     wf_out = json.loads(capsys.readouterr().out)
     assert wf_out["status"] == "ok"
+    assert wf_out["job_id"] is None
+    assert wf_out["run_dir"] is None
     assert wf_out["value"] == {"count": 2}
     assert captured_wf["default_preset"] == "qwen4-low"
     assert captured_wf["args"] == {"n": 2}
@@ -532,6 +538,7 @@ def test_cli_routing_and_module_help(
     assert help_proc.returncode == 0
     assert "presets" in help_proc.stdout
     assert "workflow" in help_proc.stdout
+    assert "jobs" in help_proc.stdout
     assert "cache" in help_proc.stdout
 
 
@@ -756,6 +763,7 @@ def test_cli_allowed_root_profile_env_and_cache_flags(
             "qwen4-high",
             "--prompt",
             "check",
+            "--no-persist",
         ]
     )
     assert rc == 0
@@ -800,6 +808,7 @@ def test_cli_allowed_root_profile_env_and_cache_flags(
             "qwen4-low",
             "--script",
             "return None",
+            "--no-persist",
         ]
     )
     assert rc == 0

@@ -25,7 +25,7 @@ A reusable multi-agent orchestration pattern layered strictly on top of the unif
 _Avoid_: adapter, plugin, wrapper
 
 **Permission Mode**:
-The explicit tool authorization level granted to a run: `read_only`, `verify`, or `coding`.
+The explicit tool authorization level granted to a run: `read_only` or `coding`.
 _Avoid_: sandbox level, tool policy
 
 **Tool Loading Mode**:

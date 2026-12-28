@@ -13,16 +13,17 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from colab_worker.core.client import InferenceClient, ProfileRegistry
-from colab_worker.core.tools.builtins import register_builtin_tools
+from colab_worker.core.tools.builtins import ProcessTracker, register_builtin_tools
 from colab_worker.core.tools.registry import PermissionMode, ToolRegistry
 from colab_worker.core.trajectory import TrajectoryWriter, WorkerSummary, summarize_workers
 from colab_worker.core.worker import (
     AdaptiveConcurrencyController,
+    RuntimeHooks,
     WorkerPolicy,
     WorkerResult,
     get_concurrency_controller,
@@ -428,6 +429,7 @@ async def run_workflow(
     model: str | None = None,
     on_log: Callable[[str], Any] | None = None,
     on_phase: Callable[[str], Any] | None = None,
+    hooks: RuntimeHooks | None = None,
 ) -> WorkflowResult:
     """Execute a top-level ``await`` workflow script over ``core.worker.run_worker``.
 
@@ -472,6 +474,14 @@ async def run_workflow(
     if active_writer is not None and active_writer.flush_each_turn != policy_flush:
         active_writer.flush_each_turn = policy_flush
 
+    base_hooks = hooks or RuntimeHooks()
+    shared_tracker = (
+        base_hooks.process_tracker
+        if base_hooks.process_tracker is not None
+        else ProcessTracker()
+    )
+    effective_hooks = replace(base_hooks, process_tracker=shared_tracker)
+
     if registry is not None:
         tool_registry = registry
     else:
@@ -480,6 +490,8 @@ async def run_workflow(
             tool_registry,
             effective_roots,
             include_batch_search_alias=include_batch_search_alias,
+            shell_mode=effective_hooks.shell_mode,
+            process_tracker=shared_tracker,
         )
 
     logs: list[str] = []
@@ -564,6 +576,7 @@ async def run_workflow(
             trajectory_writer=active_writer,
             api_key=api_key,
             model=model,
+            hooks=effective_hooks,
         )
         workers.append(res.summary)
         inp, out = _summary_token_totals(res.summary)
@@ -723,7 +736,12 @@ async def run_workflow(
             elapsed_s=time.monotonic() - started,
             trajectory_path=str(active_writer.path) if active_writer is not None else None,
         )
-    except Exception as exc:
+    except BaseException as exc:
+        shared_tracker.kill_all()
+        if isinstance(exc, asyncio.CancelledError):
+            terminal_status = "cancelled"
+            terminal_error = "Workflow cancelled."
+            raise
         terminal_status = "budget_exceeded" if isinstance(exc, BudgetExceeded) else "error"
         terminal_error = f"{type(exc).__name__}: {exc}"
         summary = summarize_workers(workers)

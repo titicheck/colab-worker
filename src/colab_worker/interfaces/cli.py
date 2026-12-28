@@ -1,4 +1,4 @@
-"""Thin Phase 1 CLI (``cw presets``, ``cw run``, ``cw workflow``, ``cw cache``)."""
+"""CLI entry point (``cw presets``, ``cw run``, ``cw workflow``, ``cw jobs``, ``cw cache``)."""
 
 from __future__ import annotations
 
@@ -9,14 +9,21 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from colab_worker.core.client import ProfileRegistry, parse_env_file
-from colab_worker.core.worker import ConcurrencyPolicy, get_concurrency_controller
+from colab_worker.core.client import ClientConfig, ProfileRegistry, parse_env_file
+from colab_worker.core.worker import (
+    ConcurrencyPolicy,
+    RuntimeHooks,
+    WorkerPolicy,
+    get_concurrency_controller,
+)
 from colab_worker.mechanisms.dispatch import dispatch_one
+from colab_worker.mechanisms.jobs import JobRuntime
 from colab_worker.mechanisms.workflow import run_workflow
 
 _DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -183,63 +190,173 @@ def _resolve_allowed_roots(target_root: str, extra_roots: Sequence[str] | None) 
     return roots
 
 
-def _resolve_profile_controller(base_url: str, profile_env: str | None) -> Any | None:
+def _resolve_profile_controller(
+    base_url: str,
+    profile_env: str | None,
+    *,
+    api_key: str | None = None,
+) -> Any | None:
     if not profile_env:
         return None
     policy = ConcurrencyPolicy.from_env_file(profile_env)
-    return get_concurrency_controller(base_url, policy=policy)
+    return get_concurrency_controller(base_url, policy=policy, api_key=api_key)
+
+
+def _resolve_compress_flag(raw_flag: bool | None) -> bool | None:
+    if raw_flag is not None:
+        return bool(raw_flag)
+    return None
+
+
+def _make_runtime(args: argparse.Namespace, *, base_url: str = "http://127.0.0.1:8000/v1") -> JobRuntime:
+    return JobRuntime(
+        base_url=base_url,
+        profile_env=getattr(args, "profile_env", None),
+        shell_mode=getattr(args, "shell", None),
+        compress_requests=_resolve_compress_flag(getattr(args, "compress_requests", None)),
+        api_key=getattr(args, "api_key", None),
+        profiles_dir=getattr(args, "profiles_dir", None),
+        include_batch_search_alias=bool(getattr(args, "batch_search_alias", False)),
+        default_run_root_path=getattr(args, "run_root", None),
+    )
+
+
+def _copy_trajectory_if_requested(run_dir: Path, explicit_path: str | None) -> None:
+    if not explicit_path:
+        return
+    src = run_dir / "trajectory.jsonl"
+    if not src.is_file():
+        return
+    dst = Path(explicit_path)
+    if dst.resolve() == src.resolve():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    if args.no_persist and args.workspace == "worktree":
+        raise ValueError("--no-persist cannot be combined with --workspace worktree.")
+
     prompt = _read_text_arg(args.prompt, args.prompt_file, "prompt")
     schema = (
         json.loads(Path(args.schema_file).read_text(encoding="utf-8"))
         if args.schema_file
         else None
     )
-    profile_registry = ProfileRegistry(profiles_dir=args.profiles_dir) if args.profiles_dir else None
     allowed_roots = _resolve_allowed_roots(args.target_root, args.allowed_root)
-    controller = _resolve_profile_controller(args.base_url, args.profile_env)
 
-    result = asyncio.run(
-        dispatch_one(
-            args.base_url,
-            args.target_root,
-            args.preset,
-            prompt,
-            json_schema=schema,
-            permission_mode=args.permission_mode,
-            allowed_roots=allowed_roots,
-            include_batch_search_alias=bool(args.batch_search_alias),
-            profile_registry=profile_registry,
-            controller=controller,
-            trajectory_path=args.trajectory,
-            api_key=args.api_key,
+    if args.no_persist:
+        profile_registry = ProfileRegistry(profiles_dir=args.profiles_dir) if args.profiles_dir else None
+        controller = _resolve_profile_controller(
+            args.base_url, args.profile_env, api_key=args.api_key
         )
-    )
+        compress = bool(args.compress_requests) if args.compress_requests is not None else (
+            os.environ.get("COLAB_WORKER_COMPRESS_REQUESTS", "").strip().lower() in ("1", "true", "yes", "on")
+        )
+        worker_policy = WorkerPolicy(
+            client_config=ClientConfig(base_url=args.base_url, compress_requests=compress)
+        )
+        hooks = RuntimeHooks(shell_mode=args.shell)
+        result = asyncio.run(
+            dispatch_one(
+                args.base_url,
+                args.target_root,
+                args.preset,
+                prompt,
+                json_schema=schema,
+                permission_mode=args.permission_mode,
+                policy=worker_policy,
+                allowed_roots=allowed_roots,
+                include_batch_search_alias=bool(args.batch_search_alias),
+                profile_registry=profile_registry,
+                controller=controller,
+                trajectory_path=args.trajectory,
+                api_key=args.api_key,
+                hooks=hooks,
+            )
+        )
+        if args.json:
+            payload = {
+                "job_id": None,
+                "run_dir": None,
+                "status": result.status,
+                "result": result.result,
+                "text": result.text,
+                "role": result.role,
+                "preset": result.preset,
+                "elapsed_s": result.elapsed_s,
+                "finish_unwrapped": result.finish_unwrapped,
+                "loop_detected": result.loop_detected,
+                "summary": result.summary,
+            }
+            print(json.dumps(payload, default=_json_default))
+        else:
+            if result.result is not None:
+                print(json.dumps(result.result, ensure_ascii=False, indent=2, default=_json_default))
+            else:
+                print(result.text)
+        return 0 if result.status == "ok" else 1
+
+    runtime = _make_runtime(args, base_url=args.base_url)
+
+    async def _run_job() -> tuple[Any, dict[str, Any]]:
+        if schema is not None:
+            handle = await runtime.start(
+                "subagent",
+                payload={"prompt": prompt, "json_schema": schema},
+                preset=args.preset,
+                target_root=args.target_root,
+                permission_mode=args.permission_mode,
+                workspace=args.workspace,
+                run_root=args.run_root,
+                allowed_roots=allowed_roots,
+            )
+        else:
+            handle = await runtime.submit(
+                prompt,
+                args.preset,
+                args.target_root,
+                permission_mode=args.permission_mode,
+                workspace=args.workspace,
+                run_root=args.run_root,
+                allowed_roots=allowed_roots,
+            )
+        res = await runtime.wait(handle.job_id, run_root=args.run_root)
+        return handle, res
+
+    handle, res = asyncio.run(_run_job())
+    _copy_trajectory_if_requested(handle.run_dir, args.trajectory)
 
     if args.json:
         payload = {
-            "status": result.status,
-            "result": result.result,
-            "text": result.text,
-            "role": result.role,
-            "preset": result.preset,
-            "elapsed_s": result.elapsed_s,
-            "finish_unwrapped": result.finish_unwrapped,
-            "loop_detected": result.loop_detected,
-            "summary": result.summary,
+            "job_id": handle.job_id,
+            "run_dir": str(handle.run_dir),
+            "status": res.get("status"),
+            "result": res.get("result"),
+            "text": res.get("text", ""),
+            "role": res.get("role", "worker"),
+            "preset": res.get("preset", args.preset),
+            "elapsed_s": res.get("elapsed_s", 0.0),
+            "finish_unwrapped": res.get("finish_unwrapped", False),
+            "loop_detected": res.get("loop_detected", False),
+            "patch_path": res.get("patch_path"),
+            "changed_files": res.get("changed_files", []),
+            "summary": res.get("summary", {}),
         }
         print(json.dumps(payload, default=_json_default))
     else:
-        if result.result is not None:
-            print(json.dumps(result.result, ensure_ascii=False, indent=2, default=_json_default))
+        if res.get("result") is not None:
+            print(json.dumps(res.get("result"), ensure_ascii=False, indent=2, default=_json_default))
         else:
-            print(result.text)
-    return 0 if result.status == "ok" else 1
+            print(res.get("text", ""))
+    return 0 if res.get("status") == "ok" else 1
 
 
 def _cmd_workflow(args: argparse.Namespace) -> int:
+    if args.no_persist and args.workspace == "worktree":
+        raise ValueError("--no-persist cannot be combined with --workspace worktree.")
+
     script = _read_text_arg(args.script, args.script_file, "script")
     wf_args = _load_optional_json(args.args, args.args_file, "args")
     if wf_args is not None and not isinstance(wf_args, Mapping):
@@ -247,46 +364,168 @@ def _cmd_workflow(args: argparse.Namespace) -> int:
     model_map = json.loads(args.model_map) if args.model_map else None
     if model_map is not None and not isinstance(model_map, Mapping):
         raise ValueError("--model-map must decode to a JSON object.")
-    profile_registry = ProfileRegistry(profiles_dir=args.profiles_dir) if args.profiles_dir else None
     allowed_roots = _resolve_allowed_roots(args.target_root, args.allowed_root)
-    controller = _resolve_profile_controller(args.base_url, args.profile_env)
 
-    result = asyncio.run(
-        run_workflow(
-            base_url=args.base_url,
-            target_root=args.target_root,
-            default_preset=args.preset,
-            script=script,
-            args=wf_args,
-            permission_mode=args.permission_mode,
-            allowed_roots=allowed_roots,
-            include_batch_search_alias=bool(args.batch_search_alias),
-            model_map=model_map,
-            profile_registry=profile_registry,
-            controller=controller,
-            trajectory_path=args.trajectory,
-            api_key=args.api_key,
+    if args.no_persist:
+        profile_registry = ProfileRegistry(profiles_dir=args.profiles_dir) if args.profiles_dir else None
+        controller = _resolve_profile_controller(
+            args.base_url, args.profile_env, api_key=args.api_key
         )
-    )
+        compress = bool(args.compress_requests) if args.compress_requests is not None else (
+            os.environ.get("COLAB_WORKER_COMPRESS_REQUESTS", "").strip().lower() in ("1", "true", "yes", "on")
+        )
+        worker_policy = WorkerPolicy(
+            client_config=ClientConfig(base_url=args.base_url, compress_requests=compress)
+        )
+        hooks = RuntimeHooks(shell_mode=args.shell)
+        result = asyncio.run(
+            run_workflow(
+                base_url=args.base_url,
+                target_root=args.target_root,
+                default_preset=args.preset,
+                script=script,
+                args=wf_args,
+                permission_mode=args.permission_mode,
+                policy=worker_policy,
+                allowed_roots=allowed_roots,
+                include_batch_search_alias=bool(args.batch_search_alias),
+                model_map=model_map,
+                profile_registry=profile_registry,
+                controller=controller,
+                trajectory_path=args.trajectory,
+                api_key=args.api_key,
+                hooks=hooks,
+            )
+        )
+        if args.json:
+            payload = {
+                "job_id": None,
+                "run_dir": None,
+                "status": result.status,
+                "value": result.value,
+                "output": result.output,
+                "logs": result.logs,
+                "elapsed_s": result.elapsed_s,
+                "trajectory_path": result.trajectory_path,
+                "summary": result.summary,
+                "workers": result.workers,
+            }
+            print(json.dumps(payload, default=_json_default))
+        else:
+            if result.output:
+                print(result.output, end="" if result.output.endswith("\n") else "\n")
+            if result.value is not None:
+                print(json.dumps(result.value, ensure_ascii=False, indent=2, default=_json_default))
+        return 0 if result.status == "ok" else 1
+
+    runtime = _make_runtime(args, base_url=args.base_url)
+
+    async def _run_wf_job() -> tuple[Any, dict[str, Any]]:
+        handle = await runtime.submit_workflow(
+            script=script,
+            preset=args.preset,
+            target_root=args.target_root,
+            permission_mode=args.permission_mode,
+            workspace=args.workspace,
+            run_root=args.run_root,
+            args=wf_args,
+            model_map=model_map,
+            allowed_roots=allowed_roots,
+        )
+        res = await runtime.wait(handle.job_id, run_root=args.run_root)
+        return handle, res
+
+    handle, res = asyncio.run(_run_wf_job())
+    _copy_trajectory_if_requested(handle.run_dir, args.trajectory)
 
     if args.json:
         payload = {
-            "status": result.status,
-            "value": result.value,
-            "output": result.output,
-            "logs": result.logs,
-            "elapsed_s": result.elapsed_s,
-            "trajectory_path": result.trajectory_path,
-            "summary": result.summary,
-            "workers": result.workers,
+            "job_id": handle.job_id,
+            "run_dir": str(handle.run_dir),
+            "status": res.get("status"),
+            "value": res.get("result"),
+            "output": res.get("output", res.get("text", "")),
+            "logs": res.get("logs", []),
+            "elapsed_s": res.get("elapsed_s", 0.0),
+            "trajectory_path": str(handle.run_dir / "trajectory.jsonl"),
+            "patch_path": res.get("patch_path"),
+            "changed_files": res.get("changed_files", []),
+            "summary": res.get("summary", {}),
+            "workers": res.get("workers", []),
         }
         print(json.dumps(payload, default=_json_default))
     else:
-        if result.output:
-            print(result.output, end="" if result.output.endswith("\n") else "\n")
-        if result.value is not None:
-            print(json.dumps(result.value, ensure_ascii=False, indent=2, default=_json_default))
-    return 0 if result.status == "ok" else 1
+        out = res.get("output", "")
+        if out:
+            print(out, end="" if out.endswith("\n") else "\n")
+        if res.get("result") is not None:
+            print(json.dumps(res.get("result"), ensure_ascii=False, indent=2, default=_json_default))
+    return 0 if res.get("status") == "ok" else 1
+
+
+def _cmd_jobs(args: argparse.Namespace) -> int:
+    action = args.jobs_action
+    runtime = _make_runtime(args, base_url=getattr(args, "base_url", None) or "http://127.0.0.1:8000/v1")
+
+    if action == "list":
+        jobs = runtime.list_jobs(run_root=args.run_root)
+        if args.json:
+            print(json.dumps(jobs, default=_json_default))
+        else:
+            for item in jobs:
+                print(f"{item.get('job_id')}\t{item.get('state')}\t{item.get('mechanism')}\t{item.get('preset')}")
+        return 0
+
+    if action == "status":
+        meta = runtime.status(args.job_id, run_root=args.run_root)
+        print(json.dumps(meta, ensure_ascii=False, indent=None if args.json else 2, default=_json_default))
+        return 0
+
+    if action == "result":
+        res = runtime.result(args.job_id, run_root=args.run_root)
+        print(json.dumps(res, ensure_ascii=False, indent=None if args.json else 2, default=_json_default))
+        return 0 if res.get("status") == "ok" else 1
+
+    if action == "resume":
+        prompt = _read_text_arg(args.prompt, args.prompt_file, "prompt")
+
+        async def _do_resume() -> dict[str, Any]:
+            handle = await runtime.resume(args.job_id, prompt, run_root=args.run_root)
+            return await runtime.wait(handle.job_id, run_root=args.run_root)
+
+        res = asyncio.run(_do_resume())
+        print(json.dumps(res, ensure_ascii=False, indent=None if args.json else 2, default=_json_default))
+        return 0 if res.get("status") == "ok" else 1
+
+    if action == "cancel":
+        meta = asyncio.run(runtime.cancel(args.job_id, run_root=args.run_root))
+        print(json.dumps(meta, ensure_ascii=False, indent=None if args.json else 2, default=_json_default))
+        return 0
+
+    if action == "cleanup":
+        out = runtime.cleanup(
+            args.job_id,
+            run_root=args.run_root,
+            remove_job_dir=bool(args.remove_dir),
+        )
+        print(json.dumps(out, ensure_ascii=False, indent=None if args.json else 2, default=_json_default))
+        return 0
+
+    raise ValueError(f"Unsupported jobs action: {action}")
+
+
+def _cmd_remote_exec(args: argparse.Namespace) -> int:
+    spec_data = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    runtime = JobRuntime(
+        base_url=str(spec_data.get("base_url") or "http://127.0.0.1:8000/v1"),
+        shell_mode=spec_data.get("shell_mode"),
+        compress_requests=bool(spec_data.get("compress_requests", False)),
+        api_key=spec_data.get("api_key"),
+        include_batch_search_alias=bool(spec_data.get("include_batch_search_alias", False)),
+        default_run_root_path=args.run_root,
+    )
+    res = asyncio.run(runtime.run_existing_spec(spec_data, run_root=args.run_root))
+    return 0 if res.get("status") == "ok" else 1
 
 
 def _cmd_cache(args: argparse.Namespace) -> int:
@@ -333,11 +572,19 @@ def _cmd_cache(args: argparse.Namespace) -> int:
     return proc.returncode
 
 
+def _add_execution_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--shell", choices=("auto", "bash", "powershell"), default=None)
+    parser.add_argument("--workspace", choices=("inherit", "worktree"), default="inherit")
+    parser.add_argument("--run-root", default=None)
+    parser.add_argument("--no-persist", action="store_true")
+    parser.add_argument("--compress-requests", action="store_true", default=None)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level ``cw`` argument parser."""
     parser = argparse.ArgumentParser(
         prog="cw",
-        description="colab-worker Phase 1 CLI (presets, run, workflow, cache).",
+        description="colab-worker CLI (presets, run, workflow, jobs, cache).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -346,24 +593,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_presets.add_argument("--json", action="store_true", help="Emit JSON array output.")
     p_presets.set_defaults(handler=_cmd_presets)
 
-    p_run = sub.add_parser("run", help="Dispatch a single task through mechanisms.dispatch.dispatch_one.")
+    p_run = sub.add_parser("run", help="Dispatch a single subagent task via JobRuntime.")
     p_run.add_argument("--base-url", required=True)
     p_run.add_argument("--target-root", required=True)
     p_run.add_argument("--preset", required=True)
     p_run.add_argument("--prompt", default=None)
     p_run.add_argument("--prompt-file", default=None)
     p_run.add_argument("--schema-file", default=None)
-    p_run.add_argument("--permission-mode", choices=("read_only", "verify", "coding"), default="read_only")
-    p_run.add_argument("--allowed-root", action="append", default=None, help="Additional allowed root directory (repeatable).")
+    p_run.add_argument("--permission-mode", choices=("read_only", "coding"), default="read_only")
+    p_run.add_argument("--allowed-root", action="append", default=None, help="Additional read-only reference root (repeatable).")
     p_run.add_argument("--profile-env", default=None, help="Optional hardware Profile .env file for concurrency overrides.")
     p_run.add_argument("--batch-search-alias", action="store_true")
     p_run.add_argument("--trajectory", default=None)
     p_run.add_argument("--profiles-dir", default=None)
     p_run.add_argument("--api-key", default=None)
+    _add_execution_flags(p_run)
     p_run.add_argument("--json", action="store_true")
     p_run.set_defaults(handler=_cmd_run)
 
-    p_wf = sub.add_parser("workflow", help="Execute a workflow script via mechanisms.workflow.run_workflow.")
+    p_wf = sub.add_parser("workflow", help="Execute a workflow script via JobRuntime.")
     p_wf.add_argument("--base-url", required=True)
     p_wf.add_argument("--target-root", required=True)
     p_wf.add_argument("--preset", required=True)
@@ -371,16 +619,69 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf.add_argument("--script-file", default=None)
     p_wf.add_argument("--args", default=None)
     p_wf.add_argument("--args-file", default=None)
-    p_wf.add_argument("--permission-mode", choices=("read_only", "verify", "coding"), default="read_only")
-    p_wf.add_argument("--allowed-root", action="append", default=None, help="Additional allowed root directory (repeatable).")
+    p_wf.add_argument("--permission-mode", choices=("read_only", "coding"), default="read_only")
+    p_wf.add_argument("--allowed-root", action="append", default=None, help="Additional read-only reference root (repeatable).")
     p_wf.add_argument("--profile-env", default=None, help="Optional hardware Profile .env file for concurrency overrides.")
     p_wf.add_argument("--batch-search-alias", action="store_true")
     p_wf.add_argument("--model-map", default=None)
     p_wf.add_argument("--trajectory", default=None)
     p_wf.add_argument("--profiles-dir", default=None)
     p_wf.add_argument("--api-key", default=None)
+    _add_execution_flags(p_wf)
     p_wf.add_argument("--json", action="store_true")
     p_wf.set_defaults(handler=_cmd_workflow)
+
+    p_jobs = sub.add_parser("jobs", help="Inspect, resume, cancel, or clean up persisted jobs.")
+    jobs_sub = p_jobs.add_subparsers(dest="jobs_action", required=True)
+
+    pj_list = jobs_sub.add_parser("list", help="List jobs in run_root.")
+    pj_list.add_argument("--run-root", default=None)
+    pj_list.add_argument("--json", action="store_true")
+    pj_list.set_defaults(handler=_cmd_jobs)
+
+    pj_status = jobs_sub.add_parser("status", help="Show job meta.json status.")
+    pj_status.add_argument("job_id")
+    pj_status.add_argument("--run-root", default=None)
+    pj_status.add_argument("--json", action="store_true")
+    pj_status.set_defaults(handler=_cmd_jobs)
+
+    pj_result = jobs_sub.add_parser("result", help="Show job result.json.")
+    pj_result.add_argument("job_id")
+    pj_result.add_argument("--run-root", default=None)
+    pj_result.add_argument("--json", action="store_true")
+    pj_result.set_defaults(handler=_cmd_jobs)
+
+    pj_resume = jobs_sub.add_parser("resume", help="Resume a resumable subagent job.")
+    pj_resume.add_argument("job_id")
+    pj_resume.add_argument("--prompt", default=None)
+    pj_resume.add_argument("--prompt-file", default=None)
+    pj_resume.add_argument("--base-url", required=True)
+    pj_resume.add_argument("--run-root", default=None)
+    pj_resume.add_argument("--profile-env", default=None)
+    pj_resume.add_argument("--shell", choices=("auto", "bash", "powershell"), default=None)
+    pj_resume.add_argument("--compress-requests", action="store_true", default=None)
+    pj_resume.add_argument("--profiles-dir", default=None)
+    pj_resume.add_argument("--api-key", default=None)
+    pj_resume.add_argument("--json", action="store_true")
+    pj_resume.set_defaults(handler=_cmd_jobs)
+
+    pj_cancel = jobs_sub.add_parser("cancel", help="Cancel a job.")
+    pj_cancel.add_argument("job_id")
+    pj_cancel.add_argument("--run-root", default=None)
+    pj_cancel.add_argument("--json", action="store_true")
+    pj_cancel.set_defaults(handler=_cmd_jobs)
+
+    pj_cleanup = jobs_sub.add_parser("cleanup", help="Clean up a job's worktree (and optionally dir).")
+    pj_cleanup.add_argument("job_id")
+    pj_cleanup.add_argument("--run-root", default=None)
+    pj_cleanup.add_argument("--remove-dir", action="store_true")
+    pj_cleanup.add_argument("--json", action="store_true")
+    pj_cleanup.set_defaults(handler=_cmd_jobs)
+
+    p_remote_exec = sub.add_parser("_remote-exec", help=argparse.SUPPRESS)
+    p_remote_exec.add_argument("--spec", required=True)
+    p_remote_exec.add_argument("--run-root", required=True)
+    p_remote_exec.set_defaults(handler=_cmd_remote_exec)
 
     p_cache = sub.add_parser("cache", help="Compute or sync 7-dim Compile Cache Keys.")
     p_cache.add_argument("cache_action", choices=("key", "pull", "push"))
@@ -417,6 +718,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.handler(args))
-    except ValueError as exc:
+    except (ValueError, FileNotFoundError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

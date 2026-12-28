@@ -321,18 +321,18 @@ def test_permission_modes_bash_git_and_coding_tools(tmp_path: Path) -> None:
         res_bad = asyncio.run(reg_ro.call("bash", {"command": bad_cmd}))
         assert res_bad.is_error, f"expected rejection for: {bad_cmd}"
 
-    # verify mode: hides write tools, allows bash execution, truncates 16KB head+tail, handles timeout.
-    reg_v = ToolRegistry(permission_mode="verify")
+    # coding mode: exposes bash execution, edit_file, write_file with 16KB head+tail, timeout, LF & jail enforcement.
+    reg_v = ToolRegistry(permission_mode="coding")
     register_builtin_tools(reg_v, [tmp_path])
     v_tools = {t["function"]["name"]: t["function"] for t in reg_v.openai_tools()}
-    assert set(v_tools) == {"read_file", "grep", "glob", "bash"}
+    assert set(v_tools) == {"read_file", "grep", "glob", "bash", "edit_file", "write_file"}
     assert "Execute a shell command" in v_tools["bash"]["description"]
 
     res_ok = asyncio.run(
-        reg_v.call("bash", {"command": f'"{sys.executable}" -c "print(\'verify_ok\')"'})
+        reg_v.call("bash", {"command": f'"{sys.executable}" -c "print(\'coding_ok\')"'})
     )
     assert not res_ok.is_error
-    assert "verify_ok" in res_ok.output
+    assert "coding_ok" in res_ok.output
 
     res_big = asyncio.run(
         reg_v.call(
@@ -421,7 +421,7 @@ def test_eager_lazy_threshold_and_batch_discovery(tmp_path: Path) -> None:
                 description=f"External helper tool {i}",
                 parameters=schema,
                 handler=_make_handler(f"ext_{i}"),
-                allowed_modes=frozenset({"read_only", "verify", "coding"}),
+                allowed_modes=frozenset({"read_only", "coding"}),
                 is_builtin=False,
                 loading="auto",
             )
@@ -439,7 +439,7 @@ def test_eager_lazy_threshold_and_batch_discovery(tmp_path: Path) -> None:
                 description=f"Special analytics tool {i}",
                 parameters=schema,
                 handler=_make_handler(f"ext_{i}"),
-                allowed_modes=frozenset({"read_only", "verify", "coding"}),
+                allowed_modes=frozenset({"read_only", "coding"}),
                 is_builtin=False,
                 loading="auto",
             )
@@ -540,7 +540,7 @@ if __name__ == "__main__":
     asyncio.run(_run())
 
 
-def test_windows_git_bash_resolution_and_verify_exec(
+def test_windows_git_bash_resolution_and_powershell_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import colab_worker.core.tools.builtins as builtins_mod
@@ -551,7 +551,7 @@ def test_windows_git_bash_resolution_and_verify_exec(
     assert _is_wsl_bash_shim(os.path.join(windir, "SysWOW64", "bash.exe")) is True
     assert _is_wsl_bash_shim(r"C:\Program Files\Git\bin\bash.exe") is False
 
-    # Mocked resolution skips WSL System32 shim and falls back cleanly when missing.
+    # Mocked resolution skips WSL System32 shim and falls back to PowerShell 5.1 (never cmd.exe).
     wsl_path = os.path.join(windir, "System32", "bash.exe")
     monkeypatch.setattr(builtins_mod.shutil, "which", lambda cmd: wsl_path if cmd == "bash" else None)
     monkeypatch.setattr(builtins_mod.os.path, "isfile", lambda p: False)
@@ -559,19 +559,20 @@ def test_windows_git_bash_resolution_and_verify_exec(
     assert _resolve_windows_bash() is None
 
     monkeypatch.setattr(builtins_mod.os, "name", "nt")
-    reg_no_bash = ToolRegistry(permission_mode="verify")
+    reg_no_bash = ToolRegistry(permission_mode="coding")
     register_builtin_tools(reg_no_bash, [tmp_path])
     desc_no_bash = next(
         t["function"]["description"] for t in reg_no_bash.openai_tools() if t["function"]["name"] == "bash"
     )
-    assert "cmd.exe" in desc_no_bash
+    assert "PowerShell 5.1" in desc_no_bash
+    assert "cmd.exe" not in desc_no_bash
 
-    # Undo mocks for live Windows Git Bash verification when running on nt with Git Bash installed.
+    # Undo mocks for live Windows Git Bash + PowerShell 5.1 UTF-8 verification.
     monkeypatch.undo()
     if os.name == "nt":
         resolved = _resolve_windows_bash()
         assert resolved is not None and not _is_wsl_bash_shim(resolved)
-        reg_v = ToolRegistry(permission_mode="verify")
+        reg_v = ToolRegistry(permission_mode="coding")
         register_builtin_tools(reg_v, [tmp_path])
         desc_bash = next(
             t["function"]["description"] for t in reg_v.openai_tools() if t["function"]["name"] == "bash"
@@ -585,6 +586,22 @@ def test_windows_git_bash_resolution_and_verify_exec(
         res_py = asyncio.run(reg_v.call("bash", {"command": "python -c \"print('/v1/models')\""}))
         assert not res_py.is_error
         assert res_py.output.strip() == "/v1/models"
+
+        # Explicit PowerShell 5.1 mode preserves Chinese UTF-8 output without mojibake.
+        reg_ps = ToolRegistry(permission_mode="coding")
+        register_builtin_tools(reg_ps, [tmp_path], shell_mode="powershell")
+        desc_ps = next(
+            t["function"]["description"] for t in reg_ps.openai_tools() if t["function"]["name"] == "bash"
+        )
+        assert "PowerShell 5.1" in desc_ps
+        res_ps = asyncio.run(reg_ps.call("bash", {"command": "Write-Output '中文UTF8测试'"}))
+        assert not res_ps.is_error
+        assert "中文UTF8测试" in res_ps.output
+        res_ps_py = asyncio.run(
+            reg_ps.call("bash", {"command": "python -c \"print('你好世界')\""})
+        )
+        assert not res_ps_py.is_error
+        assert "你好世界" in res_ps_py.output
 
 
 def test_build_bash_env_windows_python_fallback_and_msys_guard(tmp_path: Path) -> None:

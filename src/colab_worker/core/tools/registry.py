@@ -15,10 +15,10 @@ from colab_worker.core.schema import (
     validate_arguments,
 )
 
-PermissionMode = Literal["read_only", "verify", "coding"]
+PermissionMode = Literal["read_only", "coding"]
 ToolLoadingMode = Literal["auto", "eager", "lazy"]
 
-ALL_PERMISSION_MODES: frozenset[PermissionMode] = frozenset({"read_only", "verify", "coding"})
+ALL_PERMISSION_MODES: frozenset[PermissionMode] = frozenset({"read_only", "coding"})
 
 DEFAULT_LAZY_THRESHOLD = 16  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
 

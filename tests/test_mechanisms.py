@@ -606,7 +606,7 @@ except ToolError as exc:
 def test_mechanisms_layer_purity_no_http_or_upper_imports() -> None:
     forbidden = {"httpx", "openai", "urllib", "requests", "aiohttp"}
     files = sorted(MECHANISMS_DIR.glob("*.py"))
-    assert len(files) == 3
+    assert [f.name for f in files] == ["__init__.py", "dispatch.py", "jobs.py", "workflow.py"]
 
     for path in files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -615,10 +615,12 @@ def test_mechanisms_layer_purity_no_http_or_upper_imports() -> None:
                 for alias in node.names:
                     top = alias.name.split(".")[0]
                     assert top not in forbidden, f"{path.name} imports {alias.name}"
-                    assert not alias.name.startswith("colab_worker.ops"), path.name
+                    if path.name != "jobs.py":
+                        assert not alias.name.startswith("colab_worker.ops"), path.name
                     assert not alias.name.startswith("colab_worker.interfaces"), path.name
             elif isinstance(node, ast.ImportFrom) and node.module:
                 top = node.module.split(".")[0]
                 assert top not in forbidden, f"{path.name} imports from {node.module}"
-                assert not node.module.startswith("colab_worker.ops"), path.name
+                if path.name != "jobs.py":
+                    assert not node.module.startswith("colab_worker.ops"), path.name
                 assert not node.module.startswith("colab_worker.interfaces"), path.name

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import os
 import random
@@ -14,6 +15,8 @@ from typing import Any, Awaitable, Callable, Sequence
 import httpx
 
 _RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
+DEFAULT_GZIP_COMPRESSLEVEL = 1
+DEFAULT_GZIP_MIN_BYTES = 4096
 
 
 class ClientHTTPStatusError(RuntimeError):
@@ -227,6 +230,7 @@ class ClientConfig:
     min_thinking_budget: int = 1024  # [VERIFIED] vLLM ThinkingTokenBudgetLogitsProcessor floor
     min_body_reserve: int = 512
     safety_margin_tokens: int = 2048  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
+    compress_requests: bool = False
 
 
 @dataclass(frozen=True)
@@ -586,10 +590,18 @@ class InferenceClient:
                 raise
             raise ClientTimeoutError("request", self.config.request_timeout_s) from exc
 
+    def _encode_request_body(self, payload: dict[str, Any]) -> tuple[bytes, dict[str, str]]:
+        raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if self.config.compress_requests and len(raw_body) > DEFAULT_GZIP_MIN_BYTES:
+            compressed = gzip.compress(raw_body, compresslevel=DEFAULT_GZIP_COMPRESSLEVEL)
+            return compressed, {"Content-Type": "application/json", "Content-Encoding": "gzip"}
+        return raw_body, {"Content-Type": "application/json"}
+
     async def _post_json(self, payload: dict[str, Any]) -> dict[str, Any]:
+        body, headers = self._encode_request_body(payload)
         try:
             resp = await asyncio.wait_for(
-                self._client.post("/chat/completions", json=payload),
+                self._client.post("/chat/completions", content=body, headers=headers),
                 timeout=self.config.first_token_timeout_s,
             )
         except httpx.ConnectTimeout as exc:
@@ -602,8 +614,9 @@ class InferenceClient:
         return self._parse_non_stream(resp.json())
 
     async def _post_stream(self, payload: dict[str, Any]) -> dict[str, Any]:
+        body, headers = self._encode_request_body(payload)
         try:
-            stream_ctx = self._client.stream("POST", "/chat/completions", json=payload)
+            stream_ctx = self._client.stream("POST", "/chat/completions", content=body, headers=headers)
             resp = await stream_ctx.__aenter__()
         except httpx.ConnectTimeout as exc:
             raise ClientTimeoutError("connect", self.config.connect_timeout_s) from exc
@@ -635,12 +648,16 @@ class InferenceClient:
 
         line_iter = resp.aiter_lines().__aiter__()
         saw_first = False
+        last_data_at = time.monotonic()
 
         while True:
             stage = "stream_idle" if saw_first else "first_token"
             limit = self.config.stream_idle_timeout_s if saw_first else self.config.first_token_timeout_s
+            remaining = limit - (time.monotonic() - last_data_at)
+            if remaining <= 0:
+                raise ClientTimeoutError(stage, limit)
             try:
-                line = await asyncio.wait_for(line_iter.__anext__(), timeout=limit)
+                line = await asyncio.wait_for(line_iter.__anext__(), timeout=remaining)
             except StopAsyncIteration:
                 break
             except TimeoutError as exc:
@@ -651,6 +668,7 @@ class InferenceClient:
             if not line.startswith("data:"):
                 continue
 
+            last_data_at = time.monotonic()
             saw_first = True
             data_str = line[5:].strip()
             if data_str == "[DONE]":
