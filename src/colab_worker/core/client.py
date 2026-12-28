@@ -153,22 +153,67 @@ class ProfileRegistry:
         return sorted(self._presets)
 
 
+def _strip_inline_comment(value: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(value):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            continue
+        if ch == "#" and not in_single and not in_double:
+            if idx == 0 or value[idx - 1].isspace():
+                return value[:idx].rstrip()
+    return value.strip()
+
+
+def parse_env_file(path: str | Path) -> dict[str, str]:
+    """Parse a declarative shell ``.env`` Profile file without executing shell code."""
+    values: dict[str, str] = {}
+    for raw_line in Path(path).read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, raw_val = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        val = _strip_inline_comment(raw_val.strip())
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        values[key] = val
+    return values
+
+
 @dataclass(frozen=True)
 class ClientConfig:
     """Network, streaming, retry, and budget-clamping configuration."""
 
     base_url: str = "http://127.0.0.1:8000/v1"
     api_key: str = "EMPTY"
-    stream: bool = True  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    connect_timeout_s: float = 15.0  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    first_token_timeout_s: float = 180.0  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    stream_idle_timeout_s: float = 90.0  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    request_timeout_s: float = 600.0  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    transport_max_retries: int = 3  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    retry_base_delay_s: float = 2.0  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
+    stream: bool = True  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §2
+    connect_timeout_s: float = 15.0  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
+    first_token_timeout_s: float = 600.0  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §2
+    stream_idle_timeout_s: float = 600.0  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §2
+    request_timeout_s: float = 1800.0  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §2
+    transport_max_retries: int = 3  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
+    retry_base_delay_s: float = 2.0  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
     min_thinking_budget: int = 1024  # [VERIFIED] vLLM ThinkingTokenBudgetLogitsProcessor floor
     min_body_reserve: int = 512
-    safety_margin_tokens: int = 2048  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
+    safety_margin_tokens: int = 2048  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
 
 
 @dataclass(frozen=True)
@@ -290,7 +335,11 @@ def _build_chat_response(
     prompt_tokens = int(usage.get("prompt_tokens") or 0)
     completion_tokens = int(usage.get("completion_tokens") or 0)
     reasoning_tokens = _extract_reasoning_tokens(usage)
-    budget_saturated = (budget_effective is not None) and (reasoning_tokens >= budget_effective)
+    # vLLM ThinkingTokenBudgetLogitsProcessor stops at budget - {0, 1, 2} [VERIFIED]
+    # — see docs/research/02-live-calibration-and-qwen38-27b.md §9.3 (A4).
+    budget_saturated = (budget_effective is not None) and (
+        reasoning_tokens >= (budget_effective if budget_effective <= 2 else budget_effective - 2)
+    )
     return ChatResponse(
         content=content,
         reasoning=reasoning,

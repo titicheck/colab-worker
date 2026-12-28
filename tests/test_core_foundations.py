@@ -610,3 +610,51 @@ def test_client_retry_classification(tmp_path: Path) -> None:
 
         asyncio.run(run_non_retryable())
         assert seen["count"] == 1
+
+
+def test_client_unified_timeout_defaults_and_budget_saturated_tolerance(tmp_path: Path) -> None:
+    cfg = ClientConfig()
+    assert cfg.connect_timeout_s == 15.0
+    assert cfg.first_token_timeout_s == 600.0
+    assert cfg.stream_idle_timeout_s == 600.0
+    assert cfg.request_timeout_s == 1800.0
+    assert cfg.transport_max_retries == 3
+    assert cfg.retry_base_delay_s == 2.0
+    assert cfg.safety_margin_tokens == 2048
+
+    from colab_worker.core.client import _build_chat_response
+
+    for delta, expected in ((0, True), (1, True), (2, True), (3, False)):
+        resp = _build_chat_response(
+            content="ok",
+            reasoning="r",
+            tool_calls=[],
+            finish_reason="stop",
+            usage={
+                "prompt_tokens": 10,
+                "completion_tokens": 20,
+                "completion_tokens_details": {"reasoning_tokens": 16384 - delta},
+            },
+            budget_requested=16384,
+            budget_effective=16384,
+            budget_clamped=False,
+            latency_s=0.1,
+        )
+        assert resp.budget_saturated is expected, f"delta={delta} expected {expected}"
+
+    resp_none = _build_chat_response(
+        content="ok",
+        reasoning="r",
+        tool_calls=[],
+        finish_reason="stop",
+        usage={
+            "prompt_tokens": 10,
+            "completion_tokens": 20,
+            "completion_tokens_details": {"reasoning_tokens": 16384},
+        },
+        budget_requested=None,
+        budget_effective=None,
+        budget_clamped=False,
+        latency_s=0.1,
+    )
+    assert resp_none.budget_saturated is False

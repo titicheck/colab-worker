@@ -40,7 +40,7 @@ colab-worker/
 │       ├── presets.json             # 4 native tiers (none / low / high / xhigh)
 │       ├── a100-40g.env             # [VERIFIED] A100 40GB AWQ-W4A16 profile
 │       ├── h100-80g.env             # [UNVERIFIED] H100 80GB FP8 profile
-│       └── g4-96g.env               # [UNVERIFIED] G4 96GB FP8 + NVFP4 KV profile
+│       └── g4-96g.env               # [VERIFIED] G4 96GB FP8 + NVFP4 KV baseline (Ticket 05 refines GPU_MEM_UTIL=auto & KV watermarks)
 ├── server/                          # serve_vllm.sh, cache_sync.sh (Release compile caches)
 ├── src/colab_worker/
 │   ├── __main__.py                  # python -m colab_worker entry point
@@ -77,3 +77,4 @@ cw workflow --base-url http://127.0.0.1:8000/v1 --target-root . --preset qwen4-h
 - [docs/adr/0002-tool-reuse-and-lean-dependencies.md](docs/adr/0002-tool-reuse-and-lean-dependencies.md) — Lean dependencies, tool reuse, Permission Modes, and schema normalization
 - [docs/adr/0003-decoupled-server-adaptive-concurrency-and-release-cache.md](docs/adr/0003-decoupled-server-adaptive-concurrency-and-release-cache.md) — Decoupled Runtime Server, adaptive concurrency, and Release compile caches
 - [docs/research/01-qwen4-multiturn-benchmark.md](docs/research/01-qwen4-multiturn-benchmark.md) — Qwen4-35B-A3B empirical calibration, concurrency sweeps, and failure modes
+- [docs/research/02-live-calibration-and-qwen38-27b.md](docs/research/02-live-calibration-and-qwen38-27b.md) — G4 96GB (`sm120`) live calibration, Qwen3.8-27B gate, Stage A/B evidence, 3-dir cache, and auditable parameter ledger

@@ -307,11 +307,11 @@ def test_turn_budget_notice_injected_in_window(tmp_path: Path) -> None:
     reset_concurrency_controllers()
     (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
 
-    # Verify default policy values match Ticket 03.
+    # Verify default policy values match Ticket 04.
     default_pol = WorkerPolicy()
     assert default_pol.max_turns == 120
     assert default_pol.turn_budget_notice_window == 10
-    assert default_pol.request_timeout_s == 600.0
+    assert default_pol.request_timeout_s == 1800.0
     assert default_pol.worker_timeout_s is None
     assert default_pol.schema_max_retries == 5
     assert default_pol.loop_window == 8
@@ -715,3 +715,72 @@ def test_concurrency_missing_metrics_fallback_and_429_aimd(tmp_path: Path) -> No
 
     ctrl_after = asyncio.run(_run_worker_429())
     assert ctrl_after.aimd_limit == 4
+
+
+def test_worker_policy_unified_defaults_and_concurrency_env_loader(tmp_path: Path) -> None:
+    import ast
+
+    pol = WorkerPolicy()
+    cfg = pol.resolved_client_config("http://127.0.0.1:8199/v1")
+    assert cfg.connect_timeout_s == 15.0
+    assert cfg.first_token_timeout_s == 600.0
+    assert cfg.stream_idle_timeout_s == 600.0
+    assert cfg.request_timeout_s == 1800.0
+
+    c_pol = ConcurrencyPolicy()
+    assert c_pol.max_concurrency == 64
+    assert c_pol.kv_pause_threshold == pytest.approx(0.80)
+    assert c_pol.kv_resume_threshold == pytest.approx(0.75)
+    assert c_pol.waiting_kv_gate == pytest.approx(0.65)
+    assert c_pol.max_admit_per_window == 2
+
+    loaded = ConcurrencyPolicy.from_env(
+        {
+            "KV_PAUSE_THRESHOLD": "0.88",
+            "KV_RESUME_THRESHOLD": "0.82",
+            "WAITING_KV_GATE": "0.75",
+            "MAX_ADMIT_PER_WINDOW": "4",
+        }
+    )
+    assert loaded.kv_pause_threshold == pytest.approx(0.88)
+    assert loaded.kv_resume_threshold == pytest.approx(0.82)
+    assert loaded.waiting_kv_gate == pytest.approx(0.75)
+    assert loaded.max_admit_per_window == 4
+    assert loaded.max_concurrency == 64
+
+    partial = ConcurrencyPolicy.from_env({"KV_PAUSE_THRESHOLD": "0.86", "MAX_ADMIT_PER_WINDOW": "  "})
+    assert partial.kv_pause_threshold == pytest.approx(0.86)
+    assert partial.kv_resume_threshold == pytest.approx(0.75)
+    assert partial.waiting_kv_gate == pytest.approx(0.65)
+    assert partial.max_admit_per_window == 2
+
+    with pytest.raises(ValueError, match="KV_PAUSE_THRESHOLD"):
+        ConcurrencyPolicy.from_env({"KV_PAUSE_THRESHOLD": "not-a-float"})
+    with pytest.raises(ValueError, match="MAX_ADMIT_PER_WINDOW"):
+        ConcurrencyPolicy.from_env({"MAX_ADMIT_PER_WINDOW": "3.5"})
+
+    env_file = tmp_path / "gpu.env"
+    env_file.write_text(
+        "# test gpu profile\n"
+        "KV_PAUSE_THRESHOLD=0.88  # pause\n"
+        "KV_RESUME_THRESHOLD='0.82'\n"
+        'WAITING_KV_GATE="0.75"\n'
+        "MAX_ADMIT_PER_WINDOW=4\n",
+        encoding="utf-8",
+    )
+    from_file = ConcurrencyPolicy.from_env_file(env_file)
+    assert from_file.kv_pause_threshold == pytest.approx(0.88)
+    assert from_file.kv_resume_threshold == pytest.approx(0.82)
+    assert from_file.waiting_kv_gate == pytest.approx(0.75)
+    assert from_file.max_admit_per_window == 4
+
+    # Enforce ADR-0001 unidirectional layering: core/worker.py must not import interfaces/.
+    worker_src = Path(__file__).resolve().parents[1] / "src" / "colab_worker" / "core" / "worker.py"
+    text = worker_src.read_text(encoding="utf-8")
+    tree = ast.parse(text)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.startswith("colab_worker.interfaces")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("colab_worker.interfaces")

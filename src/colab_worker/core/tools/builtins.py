@@ -21,9 +21,9 @@ from colab_worker.core.tools.registry import (
 MAX_READ_LINES = 800  # [VERIFIED]
 MAX_READ_BYTES = 46080  # [VERIFIED]
 MAX_SEARCH_BYTES = 8800  # [VERIFIED]
-DEFAULT_BASH_TIMEOUT_S = 60.0  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-MAX_BASH_TIMEOUT_S = 300.0  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-MAX_BASH_OUTPUT_BYTES = 16384  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
+DEFAULT_BASH_TIMEOUT_S = 60.0  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §2
+MAX_BASH_TIMEOUT_S = 300.0  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §2
+MAX_BASH_OUTPUT_BYTES = 16384  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §2
 
 ALLOWED_GIT_SUBCOMMANDS: frozenset[str] = frozenset(
     {"status", "log", "diff", "show", "ls-files", "rev-parse", "branch", "grep"}
@@ -91,7 +91,7 @@ class PathJail:
 
     def _reject(self, raw_path: str) -> NoReturn:
         if raw_path.startswith("/") or raw_path.startswith("\\"):
-            # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
+            # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §2
             raise PermissionError(
                 f"Path outside allowed roots: '{raw_path}'. "
                 "Use a relative path inside the workspace root (without a leading '/')."
@@ -175,7 +175,8 @@ def _split_raw_tokens(text: str) -> list[str]:
 
 def _check_disallowed_git_flag(token: str) -> None:
     if token in DISALLOWED_GIT_FLAGS or token in _DISALLOWED_GIT_GLOBAL_FLAGS:
-        raise PermissionError(f"Disallowed git flag: '{token}'.")
+        hint = " Pass 'cwd' instead of 'git -C'." if token == "-C" else ""
+        raise PermissionError(f"Disallowed git flag: '{token}'.{hint}")
     if token.startswith("-c") and len(token) > 2:
         raise PermissionError(f"Disallowed git flag: '{token}'.")
     if token.startswith("-C") and len(token) > 2:
@@ -188,7 +189,11 @@ def _check_disallowed_git_flag(token: str) -> None:
 def validate_readonly_git_argv(argv: list[str]) -> list[str]:
     """Validate that ``argv`` is a safe read-only git invocation."""
     if not argv or argv[0] != "git":
-        raise PermissionError("Only read-only 'git' commands are permitted in read_only mode.")
+        raise PermissionError(
+            "Only bare read-only 'git' commands are permitted in read_only mode "
+            f"(allowed: {sorted(ALLOWED_GIT_SUBCOMMANDS)}; no pipes, chaining, redirection, or 'git -C'). "
+            "Use grep, glob, or read_file for file inspection and searching."
+        )
 
     idx = 1
     while idx < len(argv) and argv[idx].startswith("-"):
@@ -574,7 +579,11 @@ def register_builtin_tools(
             for meta in _SHELL_METACHAR_TOKENS:
                 if meta in command:
                     raise PermissionError(
-                        f"Shell metacharacter {meta!r} is not permitted in read_only mode."
+                        f"Shell metacharacter {meta!r} is not permitted in read_only mode. "
+                        "Use grep, glob, or read_file for file inspection and searching; "
+                        "read_only bash allows ONLY bare read-only git subcommands "
+                        f"({', '.join(sorted(ALLOWED_GIT_SUBCOMMANDS))}) with NO pipes (|), "
+                        "chaining (;, &&), redirection (>), or 'git -C'."
                     )
             argv = _split_raw_tokens(command)
             return await run_readonly_git(argv, target_cwd, clamped_timeout)
@@ -775,7 +784,10 @@ def register_builtin_tools(
             name="bash",
             description=(
                 "Execute a command inside the jailed workspace cwd. "
-                "In read_only mode, only allowlisted read-only git subcommands are permitted."
+                "In read_only mode, use grep, glob, or read_file for file inspection and searching; "
+                "read_only bash allows ONLY bare read-only git subcommands "
+                "(status, log, diff, show, ls-files, rev-parse, branch, grep) "
+                "with NO pipes (|), chaining (;, &&), redirection (>), or 'git -C'."
             ),
             parameters={
                 "type": "object",

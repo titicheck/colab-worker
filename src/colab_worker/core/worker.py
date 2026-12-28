@@ -8,7 +8,7 @@ import math
 import re
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +22,7 @@ from colab_worker.core.client import (
     ClientHTTPStatusError,
     InferenceClient,
     ProfileRegistry,
+    parse_env_file,
 )
 from colab_worker.core.context import ContextPolicy, TokenEstimator, compact_messages
 from colab_worker.core.schema import (
@@ -52,16 +53,16 @@ _DEFAULT_SYSTEM_PROMPT = (
 class WorkerPolicy:
     """Execution guardrails and timeouts for ``run_worker``."""
 
-    max_turns: int = 120  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    turn_budget_notice_window: int = 10  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    request_timeout_s: float = 600.0  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    worker_timeout_s: float | None = None  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    schema_max_retries: int = 5  # [UNVERIFIED] ceiling (lower bound >= 4 [VERIFIED]) — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    loop_window: int = 8  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    loop_warn_count: int = 3  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    loop_abort_count: int = 4  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
+    max_turns: int = 120  # [VERIFIED] (A100 peak 69, G4 peak 58) — see docs/research/02-live-calibration-and-qwen38-27b.md §10
+    turn_budget_notice_window: int = 10  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
+    request_timeout_s: float = 1800.0  # [VERIFIED] unified with ClientConfig — see docs/research/02-live-calibration-and-qwen38-27b.md §2
+    worker_timeout_s: float | None = None  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
+    schema_max_retries: int = 5  # [VERIFIED] (lower bound >= 4) — see docs/research/02-live-calibration-and-qwen38-27b.md §10
+    loop_window: int = 8  # [VERIFIED] (zero false aborts across 4,000+ turns) — see docs/research/02-live-calibration-and-qwen38-27b.md §10
+    loop_warn_count: int = 3  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
+    loop_abort_count: int = 4  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
     context_policy: ContextPolicy = field(default_factory=ContextPolicy)
-    trajectory_flush_each_turn: bool = True  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
+    trajectory_flush_each_turn: bool = True  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
     client_config: ClientConfig | None = None
 
     def resolved_client_config(self, base_url: str, *, api_key: str | None = None) -> ClientConfig:
@@ -92,17 +93,48 @@ class WorkerPolicy:
 class ConcurrencyPolicy:
     """Closed-loop Prometheus /metrics gating and AIMD fallback thresholds."""
 
-    refresh_interval_s: float = 1.0  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    kv_pause_threshold: float = 0.80  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    kv_resume_threshold: float = 0.75  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    waiting_kv_gate: float = 0.65  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    max_admit_per_window: int = 2  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    min_concurrency: int = 1  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    max_concurrency: int = 16  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    aimd_wins_per_increment: int = 8  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    aimd_backoff_base_s: float = 2.0  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    aimd_backoff_max_s: float = 30.0  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    metrics_timeout_s: float = 2.0  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
+    refresh_interval_s: float = 1.0  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
+    kv_pause_threshold: float = 0.80  # [UNVERIFIED] conservative small-GPU default; override per-GPU via .env (Ticket 05 sets G4)
+    kv_resume_threshold: float = 0.75  # [UNVERIFIED] conservative small-GPU default; override per-GPU via .env (Ticket 05 sets G4)
+    waiting_kv_gate: float = 0.65  # [UNVERIFIED] conservative small-GPU default; override per-GPU via .env (Ticket 05 sets G4)
+    max_admit_per_window: int = 2  # [UNVERIFIED] conservative small-GPU default; override per-GPU via .env (Ticket 05 sets G4)
+    min_concurrency: int = 1  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
+    max_concurrency: int = 64  # [VERIFIED] client-side safety fuse — see docs/research/02-live-calibration-and-qwen38-27b.md §9.6
+    aimd_wins_per_increment: int = 8  # [UNVERIFIED] fallback for commercial APIs without /metrics
+    aimd_backoff_base_s: float = 2.0  # [UNVERIFIED] fallback for commercial APIs without /metrics
+    aimd_backoff_max_s: float = 30.0  # [UNVERIFIED] fallback for commercial APIs without /metrics
+    metrics_timeout_s: float = 2.0  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str], **overrides: Any) -> ConcurrencyPolicy:
+        """Merge optional per-GPU env overrides over conservative code defaults."""
+        kwargs: dict[str, Any] = {}
+        for env_key, field_name in (
+            ("KV_PAUSE_THRESHOLD", "kv_pause_threshold"),
+            ("KV_RESUME_THRESHOLD", "kv_resume_threshold"),
+            ("WAITING_KV_GATE", "waiting_kv_gate"),
+        ):
+            raw = env.get(env_key)
+            if raw is not None and raw.strip() != "":
+                try:
+                    kwargs[field_name] = float(raw.strip())
+                except ValueError as exc:
+                    raise ValueError(f"Invalid float value for {env_key}: {raw!r}") from exc
+        raw_admit = env.get("MAX_ADMIT_PER_WINDOW")
+        if raw_admit is not None and raw_admit.strip() != "":
+            try:
+                kwargs["max_admit_per_window"] = int(raw_admit.strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid integer value for MAX_ADMIT_PER_WINDOW: {raw_admit!r}"
+                ) from exc
+        kwargs.update(overrides)
+        return cls(**kwargs)
+
+    @classmethod
+    def from_env_file(cls, path: str | Path, **overrides: Any) -> ConcurrencyPolicy:
+        """Load optional per-GPU concurrency overrides from a declarative ``.env`` file."""
+        return cls.from_env(parse_env_file(path), **overrides)
 
 
 @dataclass(frozen=True)

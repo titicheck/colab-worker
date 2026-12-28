@@ -14,7 +14,8 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from colab_worker.core.client import ProfileRegistry
+from colab_worker.core.client import ProfileRegistry, parse_env_file
+from colab_worker.core.worker import ConcurrencyPolicy, get_concurrency_controller
 from colab_worker.mechanisms.dispatch import dispatch_one
 from colab_worker.mechanisms.workflow import run_workflow
 
@@ -22,6 +23,15 @@ _DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_CACHE_REPO = "titicheck/colab-worker"
 _DEFAULT_CACHE_TAG = "compile-caches"
 _DEFAULT_CACHE_DIR = "/root/.triton/cache"
+_DEFAULT_FLASHINFER_CACHE_DIR = "/root/.cache/flashinfer"
+_DEFAULT_TORCHINDUCTOR_CACHE_DIR = "/tmp/torchinductor_root"
+
+__all__ = [
+    "build_parser",
+    "compute_compile_cache_key",
+    "main",
+    "parse_env_file",
+]
 
 
 def _slug(value: str) -> str:
@@ -51,51 +61,6 @@ def _int_or_str(raw: str | int | None) -> int | str:
     return text
 
 
-def _strip_inline_comment(value: str) -> str:
-    in_single = False
-    in_double = False
-    escaped = False
-    for idx, ch in enumerate(value):
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and in_double:
-            escaped = True
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            continue
-        if ch == '"' and not in_single:
-            in_double = not in_double
-            continue
-        if ch == "#" and not in_single and not in_double:
-            if idx == 0 or value[idx - 1].isspace():
-                return value[:idx].rstrip()
-    return value.strip()
-
-
-def parse_env_file(path: str | Path) -> dict[str, str]:
-    """Parse a declarative shell ``.env`` Profile file without executing shell code."""
-    values: dict[str, str] = {}
-    for raw_line in Path(path).read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[len("export ") :].strip()
-        if "=" not in line:
-            continue
-        key, raw_val = line.split("=", 1)
-        key = key.strip()
-        if not key:
-            continue
-        val = _strip_inline_comment(raw_val.strip())
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-            val = val[1:-1]
-        values[key] = val
-    return values
-
-
 def compute_compile_cache_key(
     *,
     sm_arch: str = "",
@@ -108,19 +73,23 @@ def compute_compile_cache_key(
     kv_cache_dtype: str = "",
     indexer_kv_dtype: str = "",
     max_num_seqs: str | int = "",
+    max_num_batched_tokens: str | int = "",
     max_model_len: str | int = "",
     language_model_only: str | int = "",
     spec_config: str = "",
     engram_config: str = "",
+    hf_overrides: str = "",
 ) -> str:
     """Compute the deterministic 7-dim Compile Cache Key matching ``server/cache_sync.sh``."""
-    # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
+    # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §9.5
     engine_opts = {
         "engram_config": _canonical_json_or_str(engram_config),
+        "hf_overrides": _canonical_json_or_str(hf_overrides),
         "indexer_kv_dtype": str(indexer_kv_dtype or "").strip(),
         "kv_cache_dtype": str(kv_cache_dtype or "").strip(),
         "language_model_only": str(language_model_only if language_model_only is not None else "").strip(),
         "max_model_len": _int_or_str(max_model_len),
+        "max_num_batched_tokens": _int_or_str(max_num_batched_tokens),
         "max_num_seqs": _int_or_str(max_num_seqs),
         "spec_config": _canonical_json_or_str(spec_config),
     }
@@ -157,10 +126,12 @@ def _resolve_cache_env(args: argparse.Namespace) -> dict[str, str]:
         "KV_CACHE_DTYPE": args.kv_cache_dtype,
         "INDEXER_KV_DTYPE": args.indexer_kv_dtype,
         "MAX_NUM_SEQS": args.max_num_seqs,
+        "MAX_NUM_BATCHED_TOKENS": args.max_num_batched_tokens,
         "MAX_MODEL_LEN": args.max_model_len,
         "LANGUAGE_MODEL_ONLY": args.language_model_only,
         "SPEC_CONFIG": args.spec_config,
         "ENGRAM_CONFIG": args.engram_config,
+        "HF_OVERRIDES": args.hf_overrides,
     }
     for env_name, cli_val in override_map.items():
         if cli_val is not None:
@@ -200,6 +171,25 @@ def _load_optional_json(raw: str | None, file_path: str | None, label: str) -> A
     return None
 
 
+def _resolve_allowed_roots(target_root: str, extra_roots: Sequence[str] | None) -> list[str] | None:
+    if not extra_roots:
+        return None
+    roots: list[str] = []
+    seen: set[str] = set()
+    for root in (target_root, *extra_roots):
+        if root not in seen:
+            roots.append(root)
+            seen.add(root)
+    return roots
+
+
+def _resolve_profile_controller(base_url: str, profile_env: str | None) -> Any | None:
+    if not profile_env:
+        return None
+    policy = ConcurrencyPolicy.from_env_file(profile_env)
+    return get_concurrency_controller(base_url, policy=policy)
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     prompt = _read_text_arg(args.prompt, args.prompt_file, "prompt")
     schema = (
@@ -208,6 +198,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         else None
     )
     profile_registry = ProfileRegistry(profiles_dir=args.profiles_dir) if args.profiles_dir else None
+    allowed_roots = _resolve_allowed_roots(args.target_root, args.allowed_root)
+    controller = _resolve_profile_controller(args.base_url, args.profile_env)
 
     result = asyncio.run(
         dispatch_one(
@@ -217,8 +209,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
             prompt,
             json_schema=schema,
             permission_mode=args.permission_mode,
+            allowed_roots=allowed_roots,
             include_batch_search_alias=bool(args.batch_search_alias),
             profile_registry=profile_registry,
+            controller=controller,
             trajectory_path=args.trajectory,
             api_key=args.api_key,
         )
@@ -254,6 +248,8 @@ def _cmd_workflow(args: argparse.Namespace) -> int:
     if model_map is not None and not isinstance(model_map, Mapping):
         raise ValueError("--model-map must decode to a JSON object.")
     profile_registry = ProfileRegistry(profiles_dir=args.profiles_dir) if args.profiles_dir else None
+    allowed_roots = _resolve_allowed_roots(args.target_root, args.allowed_root)
+    controller = _resolve_profile_controller(args.base_url, args.profile_env)
 
     result = asyncio.run(
         run_workflow(
@@ -263,9 +259,11 @@ def _cmd_workflow(args: argparse.Namespace) -> int:
             script=script,
             args=wf_args,
             permission_mode=args.permission_mode,
+            allowed_roots=allowed_roots,
             include_batch_search_alias=bool(args.batch_search_alias),
             model_map=model_map,
             profile_registry=profile_registry,
+            controller=controller,
             trajectory_path=args.trajectory,
             api_key=args.api_key,
         )
@@ -305,10 +303,12 @@ def _cmd_cache(args: argparse.Namespace) -> int:
             kv_cache_dtype=env_values.get("KV_CACHE_DTYPE", ""),
             indexer_kv_dtype=env_values.get("INDEXER_KV_DTYPE", ""),
             max_num_seqs=env_values.get("MAX_NUM_SEQS", ""),
+            max_num_batched_tokens=env_values.get("MAX_NUM_BATCHED_TOKENS", ""),
             max_model_len=env_values.get("MAX_MODEL_LEN", ""),
             language_model_only=env_values.get("LANGUAGE_MODEL_ONLY", ""),
             spec_config=env_values.get("SPEC_CONFIG", ""),
             engram_config=env_values.get("ENGRAM_CONFIG", ""),
+            hf_overrides=env_values.get("HF_OVERRIDES", ""),
         )
         print(key)
         return 0
@@ -323,6 +323,8 @@ def _cmd_cache(args: argparse.Namespace) -> int:
     child_env["RELEASE_REPO"] = args.repo
     child_env["RELEASE_TAG"] = args.tag
     child_env["TRITON_CACHE_DIR"] = args.cache_dir
+    child_env["FLASHINFER_CACHE_DIR"] = args.flashinfer_cache_dir
+    child_env["TORCHINDUCTOR_CACHE_DIR"] = args.torchinductor_cache_dir
 
     cmd = ["bash", str(script_path), args.cache_action]
     if args.profile_env:
@@ -352,6 +354,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--prompt-file", default=None)
     p_run.add_argument("--schema-file", default=None)
     p_run.add_argument("--permission-mode", choices=("read_only", "verify", "coding"), default="read_only")
+    p_run.add_argument("--allowed-root", action="append", default=None, help="Additional allowed root directory (repeatable).")
+    p_run.add_argument("--profile-env", default=None, help="Optional hardware Profile .env file for concurrency overrides.")
     p_run.add_argument("--batch-search-alias", action="store_true")
     p_run.add_argument("--trajectory", default=None)
     p_run.add_argument("--profiles-dir", default=None)
@@ -368,6 +372,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf.add_argument("--args", default=None)
     p_wf.add_argument("--args-file", default=None)
     p_wf.add_argument("--permission-mode", choices=("read_only", "verify", "coding"), default="read_only")
+    p_wf.add_argument("--allowed-root", action="append", default=None, help="Additional allowed root directory (repeatable).")
+    p_wf.add_argument("--profile-env", default=None, help="Optional hardware Profile .env file for concurrency overrides.")
     p_wf.add_argument("--batch-search-alias", action="store_true")
     p_wf.add_argument("--model-map", default=None)
     p_wf.add_argument("--trajectory", default=None)
@@ -382,6 +388,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cache.add_argument("--repo", default=_DEFAULT_CACHE_REPO)
     p_cache.add_argument("--tag", default=_DEFAULT_CACHE_TAG)
     p_cache.add_argument("--cache-dir", default=_DEFAULT_CACHE_DIR)
+    p_cache.add_argument("--flashinfer-cache-dir", default=_DEFAULT_FLASHINFER_CACHE_DIR)
+    p_cache.add_argument("--torchinductor-cache-dir", default=_DEFAULT_TORCHINDUCTOR_CACHE_DIR)
     p_cache.add_argument("--sm-arch", default=None)
     p_cache.add_argument("--model-id", default=None)
     p_cache.add_argument("--model-rev", default=None)
@@ -392,10 +400,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cache.add_argument("--kv-cache-dtype", default=None)
     p_cache.add_argument("--indexer-kv-dtype", default=None)
     p_cache.add_argument("--max-num-seqs", default=None)
+    p_cache.add_argument("--max-num-batched-tokens", default=None)
     p_cache.add_argument("--max-model-len", default=None)
     p_cache.add_argument("--language-model-only", default=None)
     p_cache.add_argument("--spec-config", default=None)
     p_cache.add_argument("--engram-config", default=None)
+    p_cache.add_argument("--hf-overrides", default=None)
     p_cache.set_defaults(handler=_cmd_cache)
 
     return parser

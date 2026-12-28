@@ -270,8 +270,12 @@ def test_permission_modes_bash_git_and_coding_tools(tmp_path: Path) -> None:
     # read_only mode: hides write tools, allows read-only git, blocks shell/mutating cmds.
     reg_ro = ToolRegistry(permission_mode="read_only")
     register_builtin_tools(reg_ro, [tmp_path])
-    ro_names = {t["function"]["name"] for t in reg_ro.openai_tools()}
-    assert ro_names == {"read_file", "grep", "glob", "bash"}
+    ro_tools = {t["function"]["name"]: t["function"] for t in reg_ro.openai_tools()}
+    assert set(ro_tools) == {"read_file", "grep", "glob", "bash"}
+    bash_desc = ro_tools["bash"]["description"]
+    assert "grep, glob, or read_file" in bash_desc
+    assert "bare read-only git" in bash_desc.lower()
+    assert "git -C" in bash_desc
 
     res_edit_denied = asyncio.run(
         reg_ro.call("edit_file", {"path": "hello.txt", "target": "alpha", "replacement": "x"})
@@ -285,6 +289,20 @@ def test_permission_modes_bash_git_and_coding_tools(tmp_path: Path) -> None:
     res_log = asyncio.run(reg_ro.call("bash", {"command": "git log --oneline -n 1"}))
     assert not res_log.is_error
     assert "initial commit" in res_log.output
+
+    res_pipe = asyncio.run(reg_ro.call("bash", {"command": "git status | cat"}))
+    assert res_pipe.is_error
+    assert "grep, glob, or read_file" in res_pipe.output
+    assert "bare read-only git" in res_pipe.output.lower()
+
+    res_non_git = asyncio.run(reg_ro.call("bash", {"command": "ls -la"}))
+    assert res_non_git.is_error
+    assert "grep, glob, or read_file" in res_non_git.output
+    assert "bare read-only 'git'" in res_non_git.output.lower()
+
+    res_git_c = asyncio.run(reg_ro.call("bash", {"command": f"git -C {tmp_path} status"}))
+    assert res_git_c.is_error
+    assert "cwd" in res_git_c.output.lower()
 
     for bad_cmd in (
         "git branch -D foo",
