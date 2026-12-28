@@ -24,7 +24,7 @@ from colab_worker.core.client import (
     ProfileRegistry,
     parse_env_file,
 )
-from colab_worker.core.context import ContextPolicy, TokenEstimator, compact_messages
+from colab_worker.core.context import ContextPolicy, TokenEstimator, compact_messages_async
 from colab_worker.core.schema import (
     format_retry_diagnostic,
     strip_code_fence,
@@ -62,6 +62,7 @@ class WorkerPolicy:
     loop_warn_count: int = 3  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
     loop_abort_count: int = 4  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
     context_policy: ContextPolicy = field(default_factory=ContextPolicy)
+    compaction_preset: str | None = None
     trajectory_flush_each_turn: bool = True  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
     client_config: ClientConfig | None = None
 
@@ -647,6 +648,10 @@ async def run_worker(
         nonlocal finish_unwrapped, loop_detected
 
         preset_spec = active_client.registry.get_preset(preset)
+        # Pass-3 Guard #1: fail fast on typos in explicit WorkerPolicy.compaction_preset.
+        if worker_policy.compaction_preset is not None:
+            active_client.registry.get_preset(worker_policy.compaction_preset)
+
         echo_reasoning = bool(
             getattr(preset_spec, "echo_reasoning", False)
             or preset_spec.extra_body.get("echo_reasoning", False)
@@ -656,7 +661,8 @@ async def run_worker(
         max_model_len = model_info.max_model_len
         effective_model = model if model is not None else model_info.model_id
 
-        estimator = TokenEstimator(worker_policy.context_policy.initial_bytes_per_token)
+        ctx_pol = worker_policy.context_policy
+        estimator = TokenEstimator(ctx_pol.initial_bytes_per_token)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt or _DEFAULT_SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
@@ -664,19 +670,75 @@ async def run_worker(
         recent_calls: deque[tuple[str, str]] = deque(maxlen=max(1, worker_policy.loop_window))
         finish_tool = _build_finish_tool(json_schema) if json_schema is not None else None
 
+        resolved_summary_preset = (
+            worker_policy.compaction_preset
+            or active_client.registry.get_compaction_preset(preset)
+        )
+        if resolved_summary_preset is not None and resolved_summary_preset in active_client.registry.list_presets():
+            summary_spec = active_client.registry.get_preset(resolved_summary_preset)
+            if summary_spec.thinking_token_budget is None:
+                summary_override: dict[str, Any] = {"max_tokens": ctx_pol.stage2_summary_max_tokens}
+                summary_output_reserve = ctx_pol.stage2_summary_max_tokens
+            else:
+                capped_thinking = min(
+                    summary_spec.thinking_token_budget,
+                    ctx_pol.stage2_summary_thinking_cap,
+                )
+                summary_total = capped_thinking + ctx_pol.stage2_summary_max_tokens
+                summary_override = {
+                    "thinking_token_budget": capped_thinking,
+                    "max_tokens": summary_total,
+                }
+                summary_output_reserve = summary_total
+        else:
+            resolved_summary_preset = None
+            summary_override = {"max_tokens": ctx_pol.stage2_summary_max_tokens}
+            summary_output_reserve = ctx_pol.stage2_summary_max_tokens
+
+        context_summary_preset: str | None = None
+
+        async def _summarize_for_compaction(
+            summary_messages: Sequence[dict[str, Any]],
+            max_summary_tokens: int,
+        ) -> str:
+            nonlocal context_summary_preset
+            target_preset = resolved_summary_preset if resolved_summary_preset is not None else preset
+            context_summary_preset = target_preset
+            resp = await active_client.chat_with_override(
+                list(summary_messages),
+                preset=target_preset,
+                preset_override=summary_override,
+                tools=None,
+                max_model_len=max_model_len,
+                estimated_prompt_tokens=estimator.estimate_messages(summary_messages),
+                model=effective_model,
+            )
+            return resp.content
+
         for turn_idx in range(1, worker_policy.max_turns + 1):
             context_edited = False
-            est_prompt_tokens = estimator.estimate_messages(messages)
+            compaction_stage = 0
+            context_summarized = False
+            context_summary_fallback = False
+            context_summary_preset = None
+            est_before = estimator.estimate_messages(messages)
+            est_prompt_tokens = est_before
             if max_model_len is not None:
-                compaction = compact_messages(
+                compaction = await compact_messages_async(
                     messages,
                     max_model_len,
                     preset_spec.max_tokens,
                     estimator,
-                    worker_policy.context_policy,
+                    ctx_pol,
+                    summarizer=_summarize_for_compaction,
+                    summary_output_reserve=summary_output_reserve,
                 )
                 messages = compaction.messages
                 context_edited = compaction.edited
+                compaction_stage = compaction.stage
+                context_summarized = compaction.summarized
+                context_summary_fallback = compaction.summary_fallback
+                est_before = compaction.est_tokens_before
                 est_prompt_tokens = compaction.est_tokens_after
                 if context_edited:
                     summary.context_edits_count += 1
@@ -739,6 +801,12 @@ async def run_worker(
                     "reasoning_tokens": turn_metric.reasoning_tokens,
                     "budget_saturated": turn_metric.budget_saturated,
                     "context_edited": turn_metric.context_edited,
+                    "context_compaction_stage": compaction_stage,
+                    "context_summarized": context_summarized,
+                    "context_summary_fallback": context_summary_fallback,
+                    "context_summary_preset": context_summary_preset if compaction_stage == 2 else None,
+                    "context_est_before": est_before,
+                    "context_est_after": est_prompt_tokens,
                     "arg_norm_count": turn_metric.arg_norm_count,
                     "schema_retry": turn_metric.schema_retry,
                     "tool_errors": list(turn_metric.tool_errors),

@@ -15,7 +15,9 @@ from colab_worker.core.context import (
     CompactionResult,
     ContextPolicy,
     TokenEstimator,
+    build_compaction_summary_messages,
     compact_messages,
+    compact_messages_async,
     compute_watermarks,
 )
 from colab_worker.core.schema import (
@@ -75,8 +77,10 @@ __all__ = [
     "WorkerPolicy",
     "WorkerResult",
     "WorkerSummary",
+    "build_compaction_summary_messages",
     "clamp_budgets",
     "compact_messages",
+    "compact_messages_async",
     "compute_watermarks",
     "format_retry_diagnostic",
     "get_concurrency_controller",

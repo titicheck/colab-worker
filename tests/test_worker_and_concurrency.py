@@ -784,3 +784,319 @@ def test_worker_policy_unified_defaults_and_concurrency_env_loader(tmp_path: Pat
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 assert not alias.name.startswith("colab_worker.interfaces")
+
+
+def test_run_worker_stage2_llm_compaction_override_and_trajectory(tmp_path: Path) -> None:
+    from colab_worker.core.context import ContextPolicy
+
+    # Layer-2 model-agnostic check: zero hardcoded Qwen4 private fields in core/worker.py.
+    worker_src = (Path(__file__).resolve().parents[1] / "src" / "colab_worker" / "core" / "worker.py").read_text(
+        encoding="utf-8"
+    )
+    assert "reasoning_effort" not in worker_src
+    assert "preserve_thinking" not in worker_src
+
+    big_file = tmp_path / "big.txt"
+    big_file.write_text("Z" * 18000, encoding="utf-8", newline="\n")
+
+    handoff_text = (
+        "## Goal & Constraints\nRead big.txt.\n"
+        "## Verified Facts & Evidence (file:line)\nbig.txt read.\n"
+        "## Eliminated Branches / Checked & Clean\nNone.\n"
+        "## Open Clues & Anomalies\nNone.\n"
+        "## Immediate Next Steps\nConclude."
+    )
+
+    def _run_case(
+        case_name: str,
+        reg: ProfileRegistry,
+        policy_compaction_preset: str | None,
+        port: int,
+    ) -> tuple[Any, list[dict[str, Any]], list[dict[str, Any]]]:
+        reset_concurrency_controllers()
+        traj_path = tmp_path / f"compaction_{case_name}.jsonl"
+        chat_requests: list[dict[str, Any]] = []
+        step = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal step
+            if request.url.path == "/v1/models":
+                return _models_response(max_model_len=16000)
+            if request.url.path == "/metrics":
+                return httpx.Response(404)
+            payload = json.loads(request.content.decode("utf-8"))
+            chat_requests.append(payload)
+
+            if "tools" not in payload:
+                return _json_chat_response(
+                    content=handoff_text,
+                    prompt_tokens=2000,
+                    completion_tokens=60,
+                    reasoning_tokens=0,
+                )
+
+            step += 1
+            if step <= 3:
+                return _json_chat_response(
+                    tool_calls=[_tool_call(f"c{step}", "read_file", {"path": "big.txt"})],
+                    prompt_tokens=1000 * step,
+                    completion_tokens=20,
+                    reasoning_tokens=5,
+                )
+            return _json_chat_response(
+                content="compaction_ok",
+                prompt_tokens=2500,
+                completion_tokens=15,
+                reasoning_tokens=5,
+            )
+
+        async def _go() -> Any:
+            base_url = f"http://127.0.0.1:{port}/v1"
+            ctrl = AdaptiveConcurrencyController(base_url, transport=httpx.MockTransport(handler))
+            ctx_pol = ContextPolicy(
+                stage1_eff_ratio=0.30,
+                stage2_eff_ratio=0.35,
+                keep_recent_turns=1,
+                stage2_keep_recent_turns=1,
+                initial_bytes_per_token=1.0,
+            )
+            async with InferenceClient(
+                ClientConfig(base_url=base_url, stream=False),
+                registry=reg,
+                transport=httpx.MockTransport(handler),
+            ) as client:
+                with TrajectoryWriter(traj_path) as writer:
+                    return await run_worker(
+                        base_url,
+                        tmp_path,
+                        "sample-main",
+                        "Read big.txt three times then finish.",
+                        policy=WorkerPolicy(
+                            context_policy=ctx_pol,
+                            compaction_preset=policy_compaction_preset,
+                        ),
+                        client=client,
+                        controller=ctrl,
+                        trajectory_writer=writer,
+                    )
+
+        res = asyncio.run(_go())
+        events = [json.loads(line) for line in traj_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return res, chat_requests, events
+
+    # Case 1: Default path dispatches via L1A declared compaction_preset (non-Qwen4 custom fields).
+    reg_declared = ProfileRegistry(auto_discover=False)
+    reg_declared.register_preset(
+        PresetSpec(
+            name="sample-fast",
+            thinking_token_budget=None,
+            max_tokens=4096,
+            temperature=0.25,
+            extra_body={"vendor_mode": "compact-fast"},
+        )
+    )
+    reg_declared.register_preset(
+        PresetSpec(
+            name="sample-low",
+            thinking_token_budget=2048,
+            max_tokens=4096,
+            temperature=0.6,
+            extra_body={"vendor_mode": "compact-low"},
+        )
+    )
+    reg_declared.register_preset(
+        PresetSpec(
+            name="sample-main",
+            thinking_token_budget=4096,
+            max_tokens=8192,
+            temperature=1.0,
+            extra_body={"vendor_mode": "main"},
+        ),
+        compaction_preset="sample-fast",
+    )
+
+    res1, reqs1, events1 = _run_case("declared", reg_declared, None, 8120)
+    assert res1.status == "ok" and res1.result == "compaction_ok"
+    sreq1 = [r for r in reqs1 if "tools" not in r][0]
+    assert sreq1["vendor_mode"] == "compact-fast"
+    assert sreq1["temperature"] == pytest.approx(0.25)
+    assert "thinking_token_budget" not in sreq1
+    assert sreq1["max_tokens"] >= 8192
+    assert any(
+        e["event"] == "turn"
+        and e["context_compaction_stage"] == 2
+        and e["context_summarized"] is True
+        and e["context_summary_fallback"] is False
+        and e["context_summary_preset"] == "sample-fast"
+        for e in events1
+    )
+
+    # Case 2: Explicit WorkerPolicy(compaction_preset="sample-low") overrides and preserves thinking budget.
+    res2, reqs2, events2 = _run_case("override_low", reg_declared, "sample-low", 8121)
+    assert res2.status == "ok"
+    sreq2 = [r for r in reqs2 if "tools" not in r][0]
+    assert sreq2["vendor_mode"] == "compact-low"
+    assert sreq2["temperature"] == pytest.approx(0.6)
+    assert sreq2["thinking_token_budget"] == 2048
+    # Clamped by max_model_len=16000 minus prompt tokens, or >= 2048 + 8192 when unclamped.
+    assert sreq2["max_tokens"] >= sreq2["thinking_token_budget"] + 512
+    assert any(
+        e["event"] == "turn"
+        and e["context_compaction_stage"] == 2
+        and e["context_summary_preset"] == "sample-low"
+        for e in events2
+    )
+
+    # Case 3: Bare registry with no compaction_preset falls back to current preset + max_tokens=8192.
+    reg_bare = ProfileRegistry(auto_discover=False)
+    reg_bare.register_preset(
+        PresetSpec(
+            name="sample-main",
+            thinking_token_budget=2048,
+            max_tokens=16384,
+            temperature=0.9,
+            extra_body={"vendor_mode": "bare-main"},
+        )
+    )
+    res3, reqs3, events3 = _run_case("bare_fallback", reg_bare, None, 8122)
+    assert res3.status == "ok"
+    sreq3 = [r for r in reqs3 if "tools" not in r][0]
+    assert sreq3["vendor_mode"] == "bare-main"
+    assert sreq3["max_tokens"] <= 8192
+    assert any(
+        e["event"] == "turn"
+        and e["context_compaction_stage"] == 2
+        and e["context_summary_preset"] == "sample-main"
+        for e in events3
+    )
+
+
+def test_run_worker_compaction_preset_fail_fast_and_thinking_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import colab_worker.core.worker as worker_mod
+    from colab_worker.core.context import ContextPolicy
+
+    # 1. Fail-fast KeyError on unknown explicit WorkerPolicy.compaction_preset (Turn 0, zero chat calls).
+    reset_concurrency_controllers()
+    reg_ff = _make_registry("sample-main")
+    chat_called = False
+
+    def ff_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal chat_called
+        if request.url.path == "/v1/models":
+            return _models_response()
+        chat_called = True
+        return _json_chat_response(content="should not run")
+
+    async def _run_ff() -> None:
+        base_url = "http://127.0.0.1:8130/v1"
+        ctrl = AdaptiveConcurrencyController(base_url, transport=httpx.MockTransport(ff_handler))
+        async with InferenceClient(
+            ClientConfig(base_url=base_url, stream=False),
+            registry=reg_ff,
+            transport=httpx.MockTransport(ff_handler),
+        ) as client:
+            await run_worker(
+                base_url,
+                tmp_path,
+                "sample-main",
+                "hi",
+                policy=WorkerPolicy(compaction_preset="nonexistent-tier"),
+                client=client,
+                controller=ctrl,
+            )
+
+    with pytest.raises(WorkerExecutionError, match="nonexistent-tier") as exc_info:
+        asyncio.run(_run_ff())
+    assert isinstance(exc_info.value.__cause__, KeyError)
+    assert chat_called is False
+
+    # 2. stage2_summary_thinking_cap=4096 caps qwen4-low's 24576 thinking budget to 4096 + max_tokens=12288
+    #    and passes exact summary_output_reserve=12288 into compact_messages_async.
+    reset_concurrency_controllers()
+    captured_reserves: list[int | None] = []
+    real_compact = worker_mod.compact_messages_async
+
+    async def spy_compact(*args: Any, **kwargs: Any) -> Any:
+        captured_reserves.append(kwargs.get("summary_output_reserve"))
+        return await real_compact(*args, **kwargs)
+
+    monkeypatch.setattr(worker_mod, "compact_messages_async", spy_compact)
+
+    big_file = tmp_path / "huge.txt"
+    big_file.write_text("M" * 18000, encoding="utf-8", newline="\n")
+
+    reg_cap = ProfileRegistry(auto_discover=False)
+    reg_cap.register_preset(
+        PresetSpec(
+            name="cap-low",
+            thinking_token_budget=24576,
+            max_tokens=40960,
+            temperature=1.0,
+        )
+    )
+    reg_cap.register_preset(
+        PresetSpec(
+            name="cap-main",
+            thinking_token_budget=32768,
+            max_tokens=49152,
+            temperature=1.0,
+        ),
+        compaction_preset="cap-low",
+    )
+
+    chat_reqs: list[dict[str, Any]] = []
+    step = 0
+
+    def cap_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal step
+        if request.url.path == "/v1/models":
+            return _models_response(max_model_len=200000)
+        if request.url.path == "/metrics":
+            return httpx.Response(404)
+        payload = json.loads(request.content.decode("utf-8"))
+        chat_reqs.append(payload)
+        if "tools" not in payload:
+            return _json_chat_response(content="## Goal & Constraints\nSummary ok.", prompt_tokens=1000)
+        step += 1
+        if step <= 3:
+            return _json_chat_response(
+                tool_calls=[_tool_call(f"h{step}", "read_file", {"path": "huge.txt"})],
+                prompt_tokens=1000 * step,
+            )
+        return _json_chat_response(content="done_capped", prompt_tokens=2000)
+
+    async def _run_cap() -> Any:
+        base_url = "http://127.0.0.1:8131/v1"
+        ctrl = AdaptiveConcurrencyController(base_url, transport=httpx.MockTransport(cap_handler))
+        ctx_pol = ContextPolicy(
+            stage1_eff_ratio=0.05,
+            stage1_relief_ratio=0.04,
+            stage2_eff_ratio=0.06,
+            keep_recent_turns=1,
+            stage2_keep_recent_turns=1,
+            initial_bytes_per_token=1.0,
+        )
+        async with InferenceClient(
+            ClientConfig(base_url=base_url, stream=False),
+            registry=reg_cap,
+            transport=httpx.MockTransport(cap_handler),
+        ) as client:
+            return await run_worker(
+                base_url,
+                tmp_path,
+                "cap-main",
+                "Read huge.txt three times.",
+                policy=WorkerPolicy(context_policy=ctx_pol),
+                client=client,
+                controller=ctrl,
+            )
+
+    res_cap = asyncio.run(_run_cap())
+    assert res_cap.status == "ok" and res_cap.result == "done_capped"
+    assert captured_reserves and all(r == 12288 for r in captured_reserves)
+    summary_reqs = [r for r in chat_reqs if "tools" not in r]
+    assert summary_reqs
+    assert summary_reqs[0]["thinking_token_budget"] == 4096
+    assert summary_reqs[0]["max_tokens"] == 12288

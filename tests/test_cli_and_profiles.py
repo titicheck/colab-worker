@@ -73,20 +73,23 @@ def test_qwen4_presets_schema_and_no_echo_reasoning_on_wire() -> None:
     assert "echo_reasoning" not in p_none.extra_body
 
     p_low = reg.get_preset("qwen4-low")
-    assert (p_low.reasoning_effort, p_low.thinking_token_budget, p_low.max_tokens) == ("low", 6144, 14336)
+    assert (p_low.reasoning_effort, p_low.thinking_token_budget, p_low.max_tokens) == ("low", 24576, 40960)
     assert p_low.echo_reasoning is True
     assert (p_low.temperature, p_low.top_p, p_low.top_k) == (1.0, 0.95, 20)
     assert "echo_reasoning" not in p_low.extra_body
 
     p_high = reg.get_preset("qwen4-high")
-    assert (p_high.reasoning_effort, p_high.thinking_token_budget, p_high.max_tokens) == ("high", 16384, 32768)
+    assert (p_high.reasoning_effort, p_high.thinking_token_budget, p_high.max_tokens) == ("high", 32768, 49152)
     assert p_high.echo_reasoning is True
     assert "echo_reasoning" not in p_high.extra_body
 
     p_xhigh = reg.get_preset("qwen4-xhigh")
-    assert (p_xhigh.reasoning_effort, p_xhigh.thinking_token_budget, p_xhigh.max_tokens) == ("xhigh", 24576, 40960)
+    assert (p_xhigh.reasoning_effort, p_xhigh.thinking_token_budget, p_xhigh.max_tokens) == ("xhigh", 49152, 65536)
     assert p_xhigh.echo_reasoning is True
     assert "echo_reasoning" not in p_xhigh.extra_body
+
+    for tier in ("qwen4-none", "qwen4-low", "qwen4-high", "qwen4-xhigh"):
+        assert reg.get_compaction_preset(tier) == "qwen4-low"
 
     overridden = p_high.with_override({"echo_reasoning": False})
     assert overridden.echo_reasoning is False
@@ -126,7 +129,7 @@ def test_qwen4_presets_schema_and_no_echo_reasoning_on_wire() -> None:
     assert "thinking_token_budget" not in captured_payloads[0]
     assert "echo_reasoning" not in captured_payloads[1]
     assert captured_payloads[1]["chat_template_kwargs"] == {"preserve_thinking": True}
-    assert captured_payloads[1]["thinking_token_budget"] == 16384
+    assert captured_payloads[1]["thinking_token_budget"] == 32768
 
 
 def test_hardware_env_profiles_match_calibration_ledger() -> None:
@@ -167,18 +170,23 @@ def test_hardware_env_profiles_match_calibration_ledger() -> None:
     assert g4["TRUST_REMOTE_CODE"] == "1"
     assert g4["MAX_NUM_SEQS"] == "24"
     assert g4["MAX_NUM_BATCHED_TOKENS"] == "16384"
-    assert g4["GPU_MEM_UTIL"] == "0.95"
+    assert g4["GPU_MEM_UTIL"] == "auto"
     assert json.loads(g4["SPEC_CONFIG"]) == {"method": "mtp", "num_speculative_tokens": 3}
     assert "index_share_for_mtp_iteration" not in g4["SPEC_CONFIG"]
     assert json.loads(g4["ENGRAM_CONFIG"]) == {"cpu_offload": True}
     assert g4["HF_OVERRIDES"] == ""
     g4_text = g4_path.read_text(encoding="utf-8")
     assert "[VERIFIED] canonical baseline" in g4_text
-    assert "provisional" in g4_text
-    assert "KV_PAUSE_THRESHOLD" not in g4
-    assert "KV_RESUME_THRESHOLD" not in g4
-    assert "WAITING_KV_GATE" not in g4
-    assert "MAX_ADMIT_PER_WINDOW" not in g4
+    assert "provisional" not in g4_text
+    assert "[UNVERIFIED]" not in g4_text
+
+    from colab_worker.core.worker import ConcurrencyPolicy
+
+    g4_conc = ConcurrencyPolicy.from_env_file(g4_path)
+    assert g4_conc.kv_pause_threshold == pytest.approx(0.88)
+    assert g4_conc.kv_resume_threshold == pytest.approx(0.82)
+    assert g4_conc.waiting_kv_gate == pytest.approx(0.75)
+    assert g4_conc.max_admit_per_window == 4
 
 
 def test_compile_cache_key_determinism_all_7_dimensions() -> None:

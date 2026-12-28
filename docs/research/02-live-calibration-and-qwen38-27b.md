@@ -415,26 +415,159 @@ Zero preemptions or cache eviction occurred even at **`N=13` (`95.28%` KV)**. Se
 
 ## 10. Auditable Parameter Ledger (Ticket 04 Verified vs Ticket 05 Deferred)
 
-> **Status note**: Rows marked **`[VERIFIED (T04)]`** have been written back, unit-tested, and verified offline in Ticket 04 (including `HF_OVERRIDES=''` non-empty pass-through and `GPU_MEM_UTIL=auto`/empty omit vs numeric pass-through); rows marked **`[DEFERRED -> T05]`** remain excluded from Ticket 04 and are tracked in `.scratch/v02-live-calibration/issues/05-extreme-512k-budgets-l2-hybrid-gpu-util-and-local-mode.md`.
+> **Status note**: Rows marked **`[VERIFIED (T04)]`** were finalized offline in Ticket 04; rows finalized offline in Ticket 05 are marked **`[VERIFIED (T05)]`** and backed by the raw Wave 1 & Wave 2 evidence in **`§11`** below. **Only** the organic `>374K` / `512K` natural Stage-1/Stage-2 compaction live crossing remains open in **Ticket 06** (`.scratch/v02-live-calibration/issues/06-live-512k-natural-compaction-verification.md`).
 
-| Layer & Parameter | Raw Measured Data & Artifact Path | Physical / Pareto Rationale | Target / Draft Value | Status |
+| Layer & Parameter | Raw Measured Data & Artifact Path | Physical / Pareto Rationale | Target / Locked Value | Status |
 | :--- | :--- | :--- | :--- | :---: |
 | **L1A** · `budget_saturated` predicate | A4 4/4 `delta=0` (`a4_budget_saturated_probe.json`), A2 `fastkit` `delta=1`, Group G `delta=2` | vLLM stops reasoning at `budget - {0, 1, 2}` | `reasoning_tokens >= budget_effective - 2` | `[VERIFIED (T04)]` |
 | **L1A** · Sampling / `preserve_thinking` / `echo_reasoning` / `min_*` | Gate 1D `6/6`, Gate 1A `1024`, A100 + G4 thousands of turns zero repetition | Unchanged verified defaults | Keep existing `presets.json` non-budget fields & `1024 / 512` floors | `[VERIFIED (T04)]` |
-| **L1A** · `qwen4-none` | Group G / 512K warm `N=1` `243.83 tok/s` (`runs/g4-target3-parallel/bench_512k.json`) | Official non-thinking baseline; zero reasoning overhead | `budget=null / max_tokens=4096` (do not touch `presets.json` in T04) | `[DEFERRED -> T05]` |
-| **L1A** · **`qwen4-low`** | A2 `q2=True` wide `16K` `n=513`: `p95=5,482 / p98=8,350 / p99=11,221 / max=16,384`; A3-fix OP-1 `n=63`: `max=6,662` (`a2_summary.json`, `a3_summary.json`) | Prior draft `12,288 / 28,672`; re-calibrate on 3 unsharded 512K repos (`budget=None`, `max_tokens=81920`, `valid_max` vs `spin_onset`) | TBD in T05 (prior ref: `12,288 / 28,672`) | `[DEFERRED -> T05]` |
-| **L1A** · **`qwen4-high`** | A1 R9 `q2=True` wide `32K` `n=1,008`: `p99=7,978 / max=15,541` (`0.00%` sat); T3 `n=793`: `p99=9,288` (`stage_a_summary.json`) | Never tested unsharded at 400K–512K on G4 FP8 (`context_edits=0` across all G4 runs); re-calibrate under `budget=None` | TBD in T05 (prior ref: `16,384 / 32,768`) | `[DEFERRED -> T05]` |
-| **L1A** · **`qwen4-xhigh`** | X-Pareto `q2=True` wide `49K/65K` `n=801`: `p98=12,577 / p99=15,433 / max=31,779` (`>32,768: 0`) (`xhigh_pareto_summary.json`) | Prior draft `32,768 / 49,152`; confirm unsharded 512K extreme `valid_max` vs `spin_onset` before locking `presets.json` | TBD in T05 (prior ref: `32,768 / 49,152`) | `[DEFERRED -> T05]` |
-| **L1B** · G4 Model & Quant (`g4-96g.env`) | §1.1, §4.1–4.4: `Qwen4-35B-A3B-FP8` (`rev=96ea0a85`), `524,288`, `NVFP4` KV (`6,717,675` tok), `INDEXER_KV_DTYPE=fp8`, `LANGUAGE_MODEL_ONLY=1`, `TRUST_REMOTE_CODE=1` | Single canonical G4 config (no dual FP8/NVFP4 variants); Gate 2 `3/3` PASS | Locked base env (`HF_OVERRIDES=''`) | `[VERIFIED (T04)]` |
+| **L1A** · `qwen4-none` | Group G / 512K warm `N=1` `243.83 tok/s` (`runs/g4-target3-parallel/bench_512k.json`) | Official non-thinking baseline; zero reasoning overhead | **`budget=null / max_tokens=4096`** | `[VERIFIED (T05)]` |
+| **L1A** · **`qwen4-low`** | Wave 2 `M=1` unsharded `n=70`: `p95=8,087 / p99=15,889 / max=17,301` (zero spin, §11.4) | Loose stop-loss covering `17.3K` `valid_max` (`+42%` headroom) + `+16K` body reserve | **`24,576 / 40,960`** | `[VERIFIED (T05)]` |
+| **L1A** · **`qwen4-high`** | Wave 2 `M=1` unsharded `n=74`: `p99=12,627 / max=19,258` (zero spin); A100 hist `27,354` (§11.4) | Loose stop-loss covering both G4 `19.3K` and A100 `27.4K` + `+16K` body reserve | **`32,768 / 49,152`** | `[VERIFIED (T05)]` |
+| **L1A** · **`qwen4-xhigh`** | Wave 2 `M=1` unsharded `n=104`: `p99=28,699 / max=36,724` (zero spin, §11.4) | Loose stop-loss covering `36.7K` `valid_max` (`+34%` headroom) + `+16K` body reserve | **`49,152 / 65,536`** | `[VERIFIED (T05)]` |
+| **L1A** · **`compaction_preset`** | Wave 2 controlled A/B on real `225K–278K` histories (§11.5): `26` & `23` unique citations vs `20` & `3` | Decouples model summary tier from `core/worker.py`; `+0.47s–6.33s` buys major fidelity gain | **`"compaction_preset": "qwen4-low"`** | `[VERIFIED (T05)]` |
+| **L1B** · G4 Model & Quant (`g4-96g.env`) | §1.1, §4.1–4.4: `Qwen4-35B-A3B-FP8` (`rev=96ea0a85`), `524,288`, `NVFP4` KV (`6,723,333` tok under `auto`), `INDEXER_KV_DTYPE=fp8`, `LANGUAGE_MODEL_ONLY=1`, `TRUST_REMOTE_CODE=1` | Single canonical G4 config (no dual FP8/NVFP4 variants); Gate 2 `3/3` PASS | Locked base env (`HF_OVERRIDES=''`) | `[VERIFIED (T04)]` |
 | **L1B** · `ENGRAM_CONFIG` (`g4-96g.env`) | `vllm_b2a_baseline_restored.log` L23/L36/L39/L98: default `cpu_offload=True` (`56.03 GiB` disk → `36.79 GiB` VRAM, ~18–19 GiB PLE in host RAM) | Explicit pin prevents vLLM upgrade default changes from blowing VRAM | `ENGRAM_CONFIG='{"cpu_offload":true}'` | `[VERIFIED (T04)]` |
-| **L1B** · G4 Serving Knobs (`g4-96g.env`) | B2b/B2c/B2d A/B rejected `32/32768 + index_share` (`-512,972` KV, `N=10` `-0.3%`, `Gate 2 T1` genuine fail) (`part2_summary.json`) | Baseline maximizes KV (`12.81×` 512K), retains `N=10` throughput, avoids `index_share` risk | **`MAX_NUM_SEQS=24` / `MAX_NUM_BATCHED_TOKENS=16384` / `MTP-3`** (no `index_share`) | `[VERIFIED (T04)]` |
-| **L1B** · 3-Dir Cache & 7-Dim Key | B2a: `111.7 MB` → `23.28 MB` gz, pull `0.598s`, extract `0.614s`, cold restart `114.73s` (`compile=5.0s`) vs `295.9s` (`2.58×` faster) (`b2a_cache_cold_restart.json`) | Eliminates `~140–180s` `sm120` FlashInfer/Inductor JIT; prevents chunk-size / YaRN cache collisions | 3 dirs (`triton + flashinfer + torchinductor`) + add **`MAX_NUM_BATCHED_TOKENS` & `HF_OVERRIDES`** to key (`cw cache` flags synced) | `[VERIFIED (T04)]` |
-| **L1B** · `serve_vllm.sh` GPU Routing & Flags | Code audit: 2-way check misroutes A100 80GB (`sm80`) to `h100-80g.env` | Strict 1:1 arch×profile×cache binding; T4/L4 fail-fast; explicit `auto` omits flag without blank `.env` values | 3-row `(compute_cap × min_vram)` table + `--trust-remote-code` + `HF_OVERRIDES=''` (non-empty pass-through) + `GPU_MEM_UTIL` (`auto`/empty omits, numeric passes) | `[VERIFIED (T04)]` |
-| **L1B** · `GPU_MEM_UTIL` Drain (`g4-96g.env`) | `vllm_b2a_baseline_restored.log` L130–L132: `0.95` left `2.59 GiB` unused (`50.41` vs `53.41 GiB` max, `~13.5×` 524K) | Reclaim unused VRAM via `extensible_kv_cache` with zero OOM; keep provisional `0.95` in T04 | `GPU_MEM_UTIL=0.95` in T04 → switch to `GPU_MEM_UTIL=auto` in T05 after zero-OOM check | `[DEFERRED -> T05]` |
-| **L1B** · G4 KV & Admission Watermarks | B1a `512K × N=10..13` (`N=12` `87.95%` KV, `N=13` `95.28%` KV, `0` preempt); B1b `20×64K` (`W=4` `4.06s` ramp) | Tied directly to uncapped KV pool size; sweep `512K × N=12..14` after draining `2.59 GiB` (keep `0.80/0.75/0.65/2` code defaults) | Ref at `0.95`: `0.88 / 0.82 / 0.75 / 4` → lock final values in T05 | `[DEFERRED -> T05]` |
-| **L2** · `core/context.py` Two-Stage Hybrid Compaction | A5 / A5-step1-fix: Stage 0 (`351.9K`/`353.9K`, `98.99%` hit), `1.97 bpt` hex Turn-0 400 vs `3.37 bpt` Python | Drop `0.70/0.85`; `initial_bytes_per_token=2.4`; Stage-1 `0.85` micro-compaction + Stage-2 `0.92` LLM semantic summary (`max_tokens=8192`, non-thinking, fail-closed fallback) | Entire `core/context.py` moved to T05 (offline impl + live 512K stress test) | `[DEFERRED -> T05]` |
+| **L1B** · G4 Serving Knobs (`g4-96g.env`) | B2b/B2c/B2d A/B rejected `32/32768 + index_share` (`-512,972` KV, `N=10` `-0.3%`, `Gate 2 T1` genuine fail) (`part2_summary.json`) | Baseline maximizes KV (`12.82×` 512K), retains `N=10` throughput, avoids `index_share` risk | **`MAX_NUM_SEQS=24` / `MAX_NUM_BATCHED_TOKENS=16384` / `MTP-3`** (no `index_share`) | `[VERIFIED (T04)]` |
+| **L1B** · 3-Dir Cache & 7-Dim Key | B2a (`2.58×` cold restart) + Wave 1 refreshed `eng582e0ca5` (`11,347,333 B`, §11.1) | Eliminates `~140–180s` `sm120` FlashInfer/Inductor JIT; prevents chunk-size / YaRN cache collisions | 3 dirs (`triton + flashinfer + torchinductor`) + **`MAX_NUM_BATCHED_TOKENS` & `HF_OVERRIDES`** in key | `[VERIFIED (T04/T05)]` |
+| **L1B** · `serve_vllm.sh` GPU Routing & Flags | Code audit: 2-way check misroutes A100 80GB (`sm80`) to `h100-80g.env` | Strict 1:1 arch×profile×cache binding; T4/L4 fail-fast; explicit `auto` omits flag without blank `.env` values | 3-row `(compute_cap × min_vram)` table + `--trust-remote-code` + `HF_OVERRIDES=''` + `GPU_MEM_UTIL` | `[VERIFIED (T04)]` |
+| **L1B** · `GPU_MEM_UTIL` Drain (`g4-96g.env`) | Wave 1 `vllm_t05_auto.log` (§11.1): `55.16 GiB` initial / `50.86 GiB` committed (`3565` blocks, `6,723,333` tok / `12.82×`), warning eliminated, `0` OOM | Clean official `extensible_kv_cache` invocation with zero unused-VRAM warning | **`GPU_MEM_UTIL=auto`** | `[VERIFIED (T05)]` |
+| **L1B** · G4 KV & Admission Watermarks | Wave 1 `512K × N=12..14` (§11.2): `N=12` `87.54%` KV / `99.60%` hit, `N=13` `97.03%` red zone, `N=14` `56.91%` LRU eviction cliff; `20×64K` `W=4` | Keeps `~12.5%` headroom below `N=13` red zone and `N=14` `33×` eviction cliff | **`0.88 / 0.82 / 0.75 / 4`** | `[VERIFIED (T05)]` |
+| **L2** · `core/context.py` Two-Stage Hybrid Compaction | Wave 2 A/B + tight-window e2e + offline hardening (Upgrades A/B/D + decoupled `4K` thinking cap + fallback tail-trim guard, §11.5) | Monotonic `0.85/0.92`, anti-thrash `0.80` relief, Turn-0 `task_goal`, UTF-8 byte cap protecting prior handoffs, `2.4 bpt` cold start | Implemented & unit-tested; **organic `>374K` / `512K` live run pending T06** | `[T05 CODE DONE; LIVE -> T06]` |
 | **L3** · `ConcurrencyPolicy.max_concurrency` & `.env` loader | T3 capped at `16` streams while KV was `37.5%` (`target3_parallel_summary.json`) | Client-side safety fuse + per-GPU `.env` override support | **`64`** (up from `16`) + `ConcurrencyPolicy.from_env_file()` (`0.80/0.75/0.65/2` defaults) | `[VERIFIED (T04)]` |
 | **L3** · Unified 4-Stage Timeouts | Qwen3.8 Probe 6 hit `90s` idle / `600s` req; duplicate defaults found in `client.py` & `worker.py` | Single source of generous defaults across `ClientConfig` and `WorkerPolicy` | **`15 / 600 / 600 / 1800s`** (`stream=True`, `retries=3`, `safety_margin=2048`) | `[VERIFIED (T04)]` |
-| **L3** · `read_only` `bash` & Other Guardrails | T3 `read_only`: `106`/`123` wasted shell errors vs A1 `verify`: `7` errors; all A1 workers `<=48` turns | Tighten `read_only` `bash` guidance; keep generous non-swept safety margins | `max_turns=120`, loop `8/3/4`, `bash 16KB/60s/300s`, `lazy=16`, MCP `15/60s`, `HEALTH_TIMEOUT_S=720`, `CACHE_HTTP_TIMEOUT_S=120` | `[VERIFIED (T04)]` |
+| **L3** · `read_only` `bash` & Other Guardrails | T3 `read_only`: `106`/`123` errors; Wave 2 `read_only`: `20` errors (all self-corrected) → mode-aware description in T05 | Eliminates misleading `"Execute a command"` opener in `read_only` while preserving 6-primitive ADR-0002 surface | `max_turns=120`, loop `8/3/4`, `bash 16KB/60s/300s`, `lazy=16`, MCP `15/60s`, `HEALTH_TIMEOUT_S=720`, `CACHE_HTTP_TIMEOUT_S=120` | `[VERIFIED (T04/T05)]` |
 | **L3** · CLI `--allowed-root` & `--profile-env` | Code audit (`interfaces/cli.py`); Group G hit 28 out-of-repo path errors | Expose existing API capability and `.env` loader at CLI boundary | Add repeatable `--allowed-root` and optional `--profile-env` to `cw run` & `cw workflow` | `[VERIFIED (T04)]` |
-| **Mode A** · Windows Execution Plane & `bash` pre-check | Code audit (`builtins.py` `shell=True` → `cmd.exe` on Windows) | Resolve Git Bash routing / shell guidance and validate cross-network SSE for Phase 2 `ops/tunnel.py` | Run Workstream 4 from local Windows via tunnel to G4 | `[DEFERRED -> T05]` |
+| **Mode A** · Windows Execution Plane & `bash` hardening | Wave 2 (`344/344` HTTP 200, `0` retries, §11.3) + T05 Upgrades C & E (`builtins.py`) | Git Bash routing (`shell=False`, skip WSL shim), fallback-only `PATH` insert before `WindowsApps`, `MSYS_NO_PATHCONV=1` / `MSYS2_ARG_CONV_EXCL=*` | Verified offline + live Windows `verify`; `ops/tunnel.py` requirements queued in Phase 2 Ticket 06 | `[VERIFIED (T05)]` |
+
+---
+
+## 11. Ticket 05 Live Calibration Evidence (Wave 1 `GPU_MEM_UTIL=auto` & Wave 2 Mode A Unsharded 512K — Ticket 05 Locked, Ticket 06 Pending 512K Natural Compaction)
+
+> **Status**: Wave 1 and Wave 2 measurements below are locked as the canonical **Ticket 05** L1A/L1B defaults in `profiles/qwen4-35b-a3b/{presets.json,g4-96g.env}` alongside Ticket 05 offline hardening upgrades (Upgrades A–E + 2 Pass-3 guards). **Only** the organic `>374K` / `512K` natural Stage-1/Stage-2 compaction live verification remains open in **Ticket 06** (`.scratch/v02-live-calibration/issues/06-live-512k-natural-compaction-verification.md`). The G4 96GB instance has been shut down (`0.00 CU/hr` verified across all active Colab accounts; see §11.6).
+
+### 11.1 Wave 1 — `GPU_MEM_UTIL=auto` Full-VRAM Drain & Refreshed 3-Dir Compile Cache
+
+Compared `GPU_MEM_UTIL=auto` (omitting `--gpu-memory-utilization`; `vllm_t05_auto.log`) directly against Ticket 03's `GPU_MEM_UTIL=0.95` baseline (`vllm_b2a_baseline_restored.log`) on the same G4 96GB (`94.97 GiB` usable) running `Qwen/Qwen4-35B-A3B-FP8` (`rev=96ea0a85`, `524,288`, `nvfp4` KV, `MTP-3`, `24 / 16384`):
+
+| Startup Metric | `GPU_MEM_UTIL=0.95` (T03 B2a) | **`GPU_MEM_UTIL=auto` (T05 Wave 1)** | Delta / Observation |
+| :--- | ---: | ---: | :--- |
+| `--gpu-memory-utilization` flag | `0.95` (`90.22 GiB` cap) | **omitted** (`1.0`, `94.97 GiB`) | Clean official `extensible_kv_cache` invocation |
+| `EngramConfig` & GPU weights | `cpu_offload=True` (`36.79 GiB`) | `cpu_offload=True` (`36.79 GiB`) | Confirmed (`ngram_embedding` pinned on host CPU RAM) |
+| Initial `Available KV cache memory` | `50.41 GiB` | **`55.16 GiB`** | **`+4.75 GiB`** initial sizing headroom |
+| `extensible_kv_cache.py:703` warning | **WARNING** (`2.59 GiB` unused) | **Eliminated** | Zero unused-VRAM warning |
+| Transient activation headroom | `2.76 GiB` (`44.84 GiB` max reserve) | `2.76 GiB` (`42.26 GiB` max reserve) | Identical transient safety reserve |
+| Final committed KV blocks / pool | `3562` blocks (`48.28 GiB`) | **`3565` blocks (`50.86 GiB`)** | `+3` blocks (`+2.58 GiB` reported) |
+| Usable KV tokens (`524,288` slots) | `6,717,675` tok (`12.81×`) | **`6,723,333` tok (`12.82×`)** | `+5,658` tok (nearly identical; zero OOM) |
+
+- **Refreshed 3-dir compile cache pushed (Ticket 04 updated 7-dim key)**:
+  - Asset: `sm120__qwen-qwen4-35b-a3b-fp8__96ea0a85__vllm0.36.0__torch2.14.0-cu130__cu13.0.3__py3.13.18__eng582e0ca5.tar.gz`
+  - Published to `titicheck/colab-worker@compile-caches`: **`11,347,333 B`**, `state=uploaded`, `sha256:44fc403e595fabf75c2cbd9a555cd16b92222abe7bdc28325b0c1adcc2e28b0f` (uploaded via local `gh release upload` using keyring auth; zero PAT ever passed to Colab, argv, or logs).
+- **Finding**: Under `0.95`, vLLM `0.36.0`'s `extensible_kv_cache` had already reclaimed most block-aligned headroom post-warmup (`12.81× -> 12.82×`). Switching to `GPU_MEM_UTIL=auto` eliminates the startup warning, keeps zero OOM, and yields the clean canonical configuration.
+
+### 11.2 Wave 1 — `512K × N=12, 13, 14` High-KV Saturation, Prefix-Cache Retention & Burst Sanity (`W=4/6`)
+
+Measured on live G4 (`kv_cliff_summary.json`, `target_tokens=510,000`, calibrated `dry_tokens=510,938`, `max_tokens=256`, `reasoning_effort="none"`, `0` HTTP errors across all cells, `elapsed=1,072.303s`):
+
+| `N` Streams (`~511K`) | Cold Wall / `TTFT p50` / `dec_agg` | Cold KV Peak (`wait`) | Warm Wall / `TTFT p50` / `TTFT p95` | **Warm `dec_p50` / `dec_agg`** | **Warm KV Peak** | **Warm Hit Rate** | Preempt | Regime Verdict |
+| ---: | :---: | :---: | :---: | :---: | ---: | ---: | ---: | :--- |
+| **`12`** | `253.67s` / `136.06s` / `13.13` | `29.46%` (`11`) | **`3.93s`** / `1.36s` / `1.45s` | **`92.37` / `740.02 tok/s`** | **`87.54%`** | **`99.60%`** | `0` | **Safe sweet spot** (`~12.5%` / `~840K` tok headroom for thinking) |
+| **`13`** | `274.81s` / `146.59s` / `13.05` | `28.76%` (`12`) | **`4.18s`** / `1.38s` / `1.49s` | **`82.43` / `776.59 tok/s`** | **`97.03%`** | **`99.60%`** | `0` | **Red zone** (only `~3%` / `~200K` total headroom; risky under 13× long thinking) |
+| **`14`** | `295.97s` / `157.32s` / `12.98` | `30.67%` (`13`) | **`129.73s`** / `1.56s` / `115.50s` | **`4.74` / `23.53 tok/s`** | `73.18%` (`wait=5`) | **`56.91%`** | `0` | **Hard LRU Prefix-Cache eviction cliff** (`33×` aggregate throughput collapse) |
+
+- **Critical negative observation (`N=14`)**: `7.15M` requested tokens exceeded the `6.72M` KV pool, triggering **LRU Prefix-Cache eviction** (`hit_rate` collapsed `99.60% -> 56.91%`, `dec_agg` collapsed `776.59 -> 23.53 tok/s`, warm wall `4.18s -> 129.73s`) while `preemptions_delta` stayed **`0.0`**. Client concurrency admission therefore **cannot** rely on `num_preemptions_total` alone and must gate on KV usage headroom. *(Note: the automated summary field `part_b_prefix_retention` selected `N=14` because it filtered solely on `preemptions_delta == 0`; the true highest zero-eviction, zero-preemption concurrency is **`N=13`**.)*
+- **Part C burst sanity (`20 × 64,119` tok, `max_tokens=256`, `0` errors / `0` preemptions)**:
+  - `W=4`: `wall=43.293s`, `admit_t_10th=2.02s / 20th=4.06s`, `kv_peak=31.20%`, `wait_peak=17`, `ttft_p50=19.67s / p95=34.99s`, `dec_agg=125.86 tok/s`.
+  - `W=6`: `wall=43.275s`, `admit_t_10th=1.01s / 20th=3.04s`, `kv_peak=31.03%`, `wait_peak=17`, `ttft_p50=20.70s / p95=36.03s`, `dec_agg=125.91 tok/s`.
+- **Locked G4 L1B values (Ticket 05)**: **`GPU_MEM_UTIL=auto`** + **`KV_PAUSE_THRESHOLD=0.88 / KV_RESUME_THRESHOLD=0.82 / WAITING_KV_GATE=0.75 / MAX_ADMIT_PER_WINDOW=4`** (aligns with `N=12`'s `87.54%` sweet spot while keeping `~12.5%` headroom below the `N=13` red zone and `N=14` eviction cliff).
+
+### 11.3 Wave 2 — Mode A Local Windows Execution Plane & Authenticated Tunnel Telemetry (for Phase 2 `ops/tunnel.py`)
+
+Validated end-to-end Mode A execution (local Windows `colab-worker` reading local repos directly + remote G4 inference over an authenticated Cloudflare Quick Tunnel):
+
+- **Tunnel & auth architecture validated**:
+  - Remote Bearer-authenticated SSE proxy on G4 front-ending `127.0.0.1:8000` (configured with `20s` `: keepalive\n\n` heartbeat; verified unauthenticated `HTTP 401` rejection on both `/v1/*` and `/metrics`).
+  - Cloudflare Quick Tunnel + local Windows loopback bridge (`127.0.0.1:18000`) injecting the `Bearer` header uniformly for **both** `/v1/*` and `/metrics` (reusable pattern for Phase 2 `ops/tunnel.py`).
+  - Ephemeral tunnel credentials and remote proxy/tunnel processes were torn down and deleted cleanly after Wave 2 completed.
+- **Exact tunnel telemetry (`tunnel_metrics.json`, `uptime_s=833.078s`)**:
+  - Total requests: **`344/344` HTTP `200`** (`0` retries, `0` request errors, `0` HTTP `400/502/524`).
+  - Path breakdown: `/v1/models`: `13`, `/metrics`: `74`, `/v1/chat/completions`: `257`.
+  - `/metrics` polling: **`74/74` OK** (`0` errors); latency `p50=1.492s`, `p75=1.793s`, `p90=2.115s`, `p95=2.371s`, `p98=2.579s`, `p99=2.917s`, `max=3.578s`.
+  - Chat SSE first-byte latency (`n=257`): `p50=1.766s`, `p75=2.344s`, `p90=2.943s`, `p95=3.400s`, `p98=3.977s`, `p99=8.422s`, `max=11.031s`.
+  - SSE stream lifecycle: `257` started, `249` completed, `8` post-`[DONE]` early client disconnects (`0` errors), **`keepalive_lines_seen=0`** (no idle stream exceeded the `20s` keepalive interval during this wave).
+- **Windows `builtins.py` Git Bash routing smoke (`smoke_test_result.json` / `wave2_audit_summary.json["smoke_test"]`)**:
+  - `verify` mode smoke passed in `3` turns (`5.031s`, `tool_error_count=0`, `all_4_tools_called=True`: `glob`, `grep`, `read_file`, `bash`; UTF-8 intact across all tools).
+  - **Negative finding for Phase 2 / Windows docs**: Inside Git Bash invoked with `shell=False` (`[git_bash, "-c", ...]`), the inherited `PATH` did **not** expose a `python` binary (`python -c ... | grep world` exited `1`); fallback POSIX piping (`printf ... | grep world`) succeeded and printed `world`.
+
+### 11.4 Wave 2 — Extreme Unsharded (`M=1`) 9-Worker No-Budget Thinking-Cap Calibration & Top-5 Manual Audit
+
+Ran 3 full local repositories **unsharded (`M=1`)** concurrently from local Windows (`read_only` mode, zero modifications to target repos) under identical unbounded conditions (`thinking_token_budget=None`, hard floor `max_tokens=81,920`; `wave2_audit_summary.json`):
+
+- **Overall run**: **`9/9` `status="ok"`**, `total_elapsed_s=833.41s`, `0` HTTP `400`, `0` loop detections, `0` retries, peak GPU KV **`30.72%`**, `requests_running_peak=9`, `requests_waiting_peak=0`, `preemptions_delta=0.0` (`71` metric samples).
+
+| Worker (`M=1` unsharded) | Status | Turns | Tool Err | Elapsed | `max_prompt_tokens` | `first -> final bpt` | HTTP 400 |
+| :--- | :---: | ---: | ---: | ---: | ---: | :---: | ---: |
+| `cogprism_low` | `ok` | `28` | `3` | `430.00s` | `256,913` | `1.4717 -> 3.2092` | `0` |
+| `cogprism_high` | `ok` | `28` | `2` | `458.67s` | `229,009` | `1.4717 -> 3.2464` | `0` |
+| `cogprism_xhigh` | `ok` | `47` | `3` | `733.84s` | **`339,379`** | `1.4702 -> 3.3034` | `0` |
+| `wave-delivery_low` | `ok` | `25` | `2` | `327.11s` | `236,063` | `1.4841 -> 3.3337` | `0` |
+| `wave-delivery_high` | `ok` | `30` | `2` | `376.27s` | `237,392` | `1.4841 -> 3.3372` | `0` |
+| `wave-delivery_xhigh` | `ok` | `32` | `1` | `707.98s` | `310,038` | `1.4827 -> 3.3174` | `0` |
+| `orchestrator_low` | `ok` | `11` | `1` | `353.42s` | `96,271` | `1.4822 -> 3.4268` | `0` |
+| `orchestrator_high` | `ok` | `16` | `1` | `493.58s` | `121,429` | `1.4822 -> 3.3734` | `0` |
+| `orchestrator_xhigh` | `ok` | `25` | `5` | `693.70s` | `285,063` | `1.4808 -> 3.2700` | `0` |
+
+- Note on tokenizer density (`bpt` = bytes/token): Turn-1 cold requests measured `1.47–1.48 bpt` (tool schema/framing overhead on small initial prompts) and self-calibrated smoothly to `3.21–3.43 bpt` as repository files filled the context.
+
+**Per-tier unbounded `reasoning_tokens` distribution & Top-5 manual raw-text audit**:
+
+| Tier (`budget=None`, floor `81,920`) | `n` | `p50` | `p75` | `p90` | `p95` | `p98` | `p99` | **`max`** (origin) | Top-5 `ngram8_repeat_ratio` | Manual Audit (`valid_max` vs `spin_onset`) | Draft Stop-Loss (`budget / max_tokens`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :--- | :--- |
+| **`qwen4-low`** | `70` | `24.5` | `91.0` | `1,166.8` | `8,087.1` | `13,913.2` | `15,889.3` | **`17,301`** (`wave-delivery t=24`) | `0.0000–0.0017` | **Zero spin** across Top-5 (`17,301 / 15,255 / 11,724 / 9,978 / 5,776`); full-repo candidate verification | **`24,576 / 40,960`** (`+42%` over `valid_max`) |
+| **`qwen4-high`** | `74` | `0.0` | `238.5` | `5,783.5` | `7,608.6` | `9,407.3` | `12,627.4` | **`19,258`** (`wave-delivery t=29`; A100 hist: `27,354`) | `0.0000–0.0017` | **Zero spin** across Top-5 (`19,258 / 10,175 / 8,506 / 7,710 / 7,554`); synthesis & cross-file checks | **`32,768 / 49,152`** (covers both G4 `19.3K` and A100 `27.4K`) |
+| **`qwen4-xhigh`** | `104` | `67.0` | `617.0` | `6,115.6` | `12,538.3` | `16,987.0` | `28,699.2` | **`36,724`** (`orchestrator t=16`, `132,078` chars, `tool_calls`) | `0.0013–0.0051` | **Zero spin** across Top-5 (`36,724 / 29,059 / 17,065 / 15,765 / 12,899`); `t=16` audited 0%→96% across `paginate_blocks`, envelope nesting, link tests, CRLF/BOM & `harnesses.md` contracts | **`49,152 / 65,536`** (`+34%` over `valid_max`; leaves `~456K` input cap at 512K) |
+
+- **Interpretation**: Earlier sharded-comfort-zone drafts (`6K / 16K / 24K`) would truncate legitimate unsharded full-repo synthesis turns (`17.3K` on `low`, `36.7K` on `xhigh`). Because `p50 <= 67` and `p90 <= 6,116`, raising the stop-loss caps to `24,576 / 32,768 / 49,152` adds **zero latency** to normal turns while preventing premature truncation and still bounding true spin-loops.
+
+### 11.5 Wave 2 — L2 Two-Stage Hybrid Compaction, Offline Hardening & Controlled Stage-2 A/B (`qwen4-none` vs `qwen4-low`)
+
+- **L1A / L2 decoupling & Ticket 05 offline hardening upgrades**:
+  - `profiles/qwen4-35b-a3b/presets.json` declares `"compaction_preset": "qwen4-low"`; `src/colab_worker/core/worker.py` holds zero Qwen4-specific parameters (`reasoning_effort` / `preserve_thinking` hardcoding removed) and fails fast (`KeyError`) on unknown explicit `WorkerPolicy.compaction_preset` values (Pass-3 Guard #1).
+  - `src/colab_worker/core/context.py` drops raw-window `0.70/0.85` ratios and uses monotonic `eff_input_cap` watermarks (`stage1_eff_ratio=0.85`, `stage1_relief_ratio=0.80`, `stage2_eff_ratio=0.92`, `reserve_safety_margin=2048`, `initial_bytes_per_token=2.4`, `stage2_summary_max_tokens=8192`, `stage2_summary_thinking_cap=4096`, `stage2_goal_max_bytes=8192`, fail-closed deterministic fallback with tail-trim parity [Pass-3 Guard #2]).
+  - **Upgrades A–E absorbed during Ticket 05 closure**:
+    - *Upgrade A*: Read-only Turn-0 `<task_goal>` (`<= 8192` UTF-8 bytes) passed into `build_compaction_summary_messages` before `<history>`.
+    - *Upgrade B*: Strict UTF-8 byte-budget capping aligned with `TokenEstimator.bytes_per_token`, shrinking ordinary entries before touching prior `[CONTEXT COMPACTION HANDOFF ...]` blocks.
+    - *Upgrade C*: Windows non-`read_only` `bash` leaves `PATH` untouched when a real non-`WindowsApps` `python.exe` already precedes any `WindowsApps` stub; promotes an existing shadowed real `python.exe` entry ahead of a `WindowsApps\python.exe` stub (avoiding Microsoft Store exit code 49 without injecting `sys.executable`'s venv); and inserts `Path(sys.executable).parent` immediately before the first `WindowsApps` entry (or appends if none) only when no real `python.exe` exists on `PATH`.
+    - *Upgrade D*: Stage-1 anti-thrash escalation (`est_after >= stage1_relief_ratio * eff_input_cap` escalates immediately to Stage-2 instead of oscillating between `0.85` and `0.92`).
+    - *Upgrade E*: Injects `MSYS_NO_PATHCONV=1` and `MSYS2_ARG_CONV_EXCL=*` when launching Windows Git Bash in non-`read_only` `bash`.
+  - Future models plug in via `presets.json` without re-sweeping L2 watermarks.
+- **Controlled Stage-2 summary A/B on identical real 225K–278K histories (`stage2_ab_none_vs_low.json`)**:
+
+| Real History Case | Variant | Latency | Prompt / Comp / `rt` | Chars / Sections | `file:line` Citations (Total / Unique) | Key Qualitative Audit Findings |
+| :--- | :--- | ---: | :---: | :---: | :---: | :--- |
+| **`cogprism_xhigh`** (`orig=339,379` tok) | `qwen4-none` | `18.031s` | `277,632 / 1,878 / 0` | `6,004 / 5/5` | `20 / 20` | **Misread Block 2 as "NOT yet implemented"**; missed renamed symbols |
+| **`cogprism_xhigh`** (`orig=339,379` tok) | **`qwen4-low`** | `24.359s` (`+6.33s`) | `277,631 / 3,625 / 433` | `9,222 / 5/5` | **`30 / 26`** | Correctly caught refactored `Binding("dyn_sym")` / `Binding("ext")`, obsolete spec line numbers, and `ADR-0016` symbol drift |
+| **`wave-delivery_xhigh`** (`orig=310,038` tok) | `qwen4-none` | `14.344s` | `225,229 / 1,658 / 0` | `5,725 / 5/5` | `3 / 3` | Wrote "Open Clues: None identified" — dropped pending unread docs & issue backlog |
+| **`wave-delivery_xhigh`** (`orig=310,038` tok) | **`qwen4-low`** | `14.813s` (`+0.47s`) | `225,228 / 1,749 / 63` | `5,231 / 5/5` | **`23 / 23` (`7.7×`)** | Preserved 2 unread research docs, `read_only` shell constraint, and `.scratch/v013` 13-issue ledger inventory |
+
+- **Live Mode A `run_worker(compaction_preset="qwen4-low")` e2e (`live_compaction_qwen4_low_trajectory.jsonl`)**:
+  - `status="ok"`, `turns=6`, `context_edits_count=2`, `stage2_presets_used=["qwen4-low", "qwen4-low"]`.
+  - Turn 3: `stage=2, summarized=True, fallback=False, est_before=21,093 -> est_after=3,695` (`prompt_tokens=2,207`).
+  - Turn 4: `stage=2, summarized=True, fallback=False, est_before=10,784 -> est_after=3,337` (`prompt_tokens=2,459`).
+- **Honest empirical boundary (handed off to Ticket 06)**: All 9 unsharded `M=1` audits converged naturally in `11–47` turns with `max_prompt_tokens=339,379 < stage1 (374,272)`, so **organic `>374K` Stage-1/Stage-2 crossing was not triggered by the 9 workers**. Stage-1/Stage-2 behavior is verified by offline unit tests + the 2 real `225K–278K` history A/B cases above + the tight-window live Mode A e2e test. The single remaining live verification (`>1.5×` `524K` non-archive repo crossing `0.85` / `0.92` organically) is tracked in Ticket 06 (`.scratch/v02-live-calibration/issues/06-live-512k-natural-compaction-verification.md`).
+
+### 11.6 Consolidated Locked Decision Table (Ticket 05 Closed Offline) & Verified G4 Shutdown
+
+> All rows below are finalized and committed as part of Ticket 05 offline closure. Only the natural `>374K` / `512K` live compaction run remains open in Ticket 06.
+
+| Layer / File | Locked Value | Evidence Anchor | Repo State |
+| :--- | :--- | :--- | :--- |
+| **L1A** · `profiles/qwen4-35b-a3b/presets.json` | `qwen4-none=null/4096`, `qwen4-low=24576/40960`, `qwen4-high=32768/49152`, `qwen4-xhigh=49152/65536` | §11.4 Top-5 audit (`valid_max` `17.3K / 19.3K (A100 27.4K) / 36.7K`, zero spin) | Locked (`[VERIFIED]`) |
+| **L1A** · `profiles/qwen4-35b-a3b/presets.json` | `"compaction_preset": "qwen4-low"` | §11.5 A/B (`26` & `23` unique citations vs `20` & `3`; `+0.47s–6.33s`) | Locked (`[VERIFIED]`) |
+| **L1B** · `profiles/qwen4-35b-a3b/g4-96g.env` | `GPU_MEM_UTIL=auto` + `KV_PAUSE=0.88 / KV_RESUME=0.82 / WAITING_KV_GATE=0.75 / MAX_ADMIT_PER_WINDOW=4` | §11.1 (`50.86 GiB / 12.82×`, warning gone, 0 OOM) & §11.2 (`N=12` `87.54%`, `N=13` `97.03%`, `N=14` eviction cliff) | Locked (`[VERIFIED]`) |
+| **L1B** · Compile cache release asset | Keep `eng582e0ca5` 3-dir tarball (`11,347,333 B`) | §11.1 uploaded to `compile-caches` under T04 7-dim key | Published on GitHub Releases |
+| **L2** · `src/colab_worker/core/{context,worker,client,__init__}.py` | Monotonic `0.85 / 0.80 relief / 0.92`, `initial_bytes_per_token=2.4`, decoupled `4K` thinking cap + `8K` body, Turn-0 `task_goal`, UTF-8 byte cap protecting prior handoffs, fail-closed fallback with tail-trim parity, fail-fast `compaction_preset` validation | §11.5 A/B + live Mode A e2e + offline unit tests (organic `>374K` live run queued in T06) | Locked offline (`LIVE -> T06`) |
+| **Mode A** · `src/colab_worker/core/tools/builtins.py` | Mode-aware `read_only` `bash` description, Windows Git Bash routing (`shell=False`, skip WSL shim), fallback-only `PATH` insert before `WindowsApps` (Upgrade C), `MSYS_NO_PATHCONV=1` / `MSYS2_ARG_CONV_EXCL=*` (Upgrade E) | §11.3 (`344/344` HTTP 200, `0` retries, `verify` smoke) + unit tests | Locked (`[VERIFIED]`) |
+| **SOP** · `docs/calibration-playbook.md` | Lean 4-layer onboarding playbook (dual-gate L1B sweep, unbounded L1A Top-5 + A/B, `>1.5×` L2 regression, `0.00/hr` & zero-leak hygiene) | §§11.1–11.5 | Committed & linked from `README.md` |
+
+- **Verified G4 Shutdown (`0.00 CU/hr`)**: Upon explicit user approval, the Ticket 05 G4 96GB instance was stopped via `colab_release_card(..., action="stop")`, Colab Task Pool entry was marked `done` (`100%`, GPU bindings cleared), and `colab_status()` confirmed **all 3 active Colab accounts at `active=0` and `0.00 CU/hr`** (zero active or ghost runtimes).

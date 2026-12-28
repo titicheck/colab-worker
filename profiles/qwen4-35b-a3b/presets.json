@@ -1,6 +1,7 @@
 {
   "_profile": "qwen4-35b-a3b",
-  "_calibration_ref": "docs/research/01-qwen4-multiturn-benchmark.md#8-master-parameter-calibration-ledger-verified-vs-unverified",
+  "_calibration_ref": "docs/research/02-live-calibration-and-qwen38-27b.md#11-ticket-05-live-calibration-evidence-wave-1-gpu_mem_utilauto--wave-2-mode-a-unsharded-512k--ticket-05-locked-ticket-06-pending-512k-natural-compaction",
+  "compaction_preset": "qwen4-low",
   "presets": {
     "qwen4-none": {
       "reasoning_effort": "none",
@@ -20,8 +21,8 @@
     },
     "qwen4-low": {
       "reasoning_effort": "low",
-      "thinking_token_budget": 6144,
-      "max_tokens": 14336,
+      "thinking_token_budget": 24576,
+      "max_tokens": 40960,
       "echo_reasoning": true,
       "temperature": 1.0,
       "top_p": 0.95,
@@ -35,8 +36,8 @@
     },
     "qwen4-high": {
       "reasoning_effort": "high",
-      "thinking_token_budget": 16384,
-      "max_tokens": 32768,
+      "thinking_token_budget": 32768,
+      "max_tokens": 49152,
       "echo_reasoning": true,
       "temperature": 1.0,
       "top_p": 0.95,
@@ -46,12 +47,12 @@
           "preserve_thinking": true
         }
       },
-      "_status": "thinking_token_budget=16384 [VERIFIED]; max_tokens=32768 (+16K body reserve) [UNVERIFIED] (28672 tested [VERIFIED]) — see docs/research/01-qwen4-multiturn-benchmark.md §8"
+      "_status": "[VERIFIED]"
     },
     "qwen4-xhigh": {
       "reasoning_effort": "xhigh",
-      "thinking_token_budget": 24576,
-      "max_tokens": 40960,
+      "thinking_token_budget": 49152,
+      "max_tokens": 65536,
       "echo_reasoning": true,
       "temperature": 1.0,
       "top_p": 0.95,
@@ -61,7 +62,7 @@
           "preserve_thinking": true
         }
       },
-      "_status": "thinking_token_budget=24576 [VERIFIED]; max_tokens=40960 (+16K body reserve) [UNVERIFIED] (36864 tested [VERIFIED]) — see docs/research/01-qwen4-multiturn-benchmark.md §8"
+      "_status": "[VERIFIED]"
     }
   }
 }

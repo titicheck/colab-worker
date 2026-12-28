@@ -110,6 +110,7 @@ class ProfileRegistry:
 
     def __init__(self, profiles_dir: str | Path | None = None, *, auto_discover: bool = True) -> None:
         self._presets: dict[str, PresetSpec] = {}
+        self._compaction_presets: dict[str, str] = {}
         if profiles_dir is not None:
             self.load_directory(profiles_dir)
         elif auto_discover:
@@ -117,22 +118,34 @@ class ProfileRegistry:
             if discovered is not None:
                 self.load_directory(discovered)
 
-    def register_preset(self, spec: PresetSpec) -> None:
+    def register_preset(self, spec: PresetSpec, *, compaction_preset: str | None = None) -> None:
         self._presets[spec.name] = spec
+        if isinstance(compaction_preset, str) and compaction_preset.strip():
+            self._compaction_presets[spec.name] = compaction_preset.strip()
 
     def load_presets_file(self, path: str | Path) -> int:
         file_path = Path(path)
         raw = json.loads(file_path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return 0
+        raw_compaction = raw.get("compaction_preset")
+        compaction_preset = raw_compaction.strip() if isinstance(raw_compaction, str) else ""
         entries = raw.get("presets") if isinstance(raw.get("presets"), dict) else raw
         loaded = 0
         for name, cfg in entries.items():
             if not isinstance(name, str) or name.startswith("_") or not isinstance(cfg, dict):
                 continue
             self._presets[name] = PresetSpec.from_dict(name, cfg)
+            if compaction_preset:
+                self._compaction_presets[name] = compaction_preset
             loaded += 1
         return loaded
+
+    def get_compaction_preset(self, name: str) -> str | None:
+        target = self._compaction_presets.get(name)
+        if target and target in self._presets:
+            return target
+        return None
 
     def load_directory(self, directory: str | Path) -> int:
         root = Path(directory)

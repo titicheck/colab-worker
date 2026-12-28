@@ -7,6 +7,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NoReturn
@@ -365,6 +366,123 @@ def _require_git() -> str:
     return resolved
 
 
+def _is_wsl_bash_shim(path: str) -> bool:
+    """Return True when ``path`` points to the Windows WSL bash shim."""
+    norm = os.path.normcase(os.path.normpath(path))
+    windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or r"C:\Windows"
+    windir_norm = os.path.normcase(os.path.normpath(windir))
+    wsl_shims = {
+        os.path.join(windir_norm, "system32", "bash.exe"),
+        os.path.join(windir_norm, "sysnative", "bash.exe"),
+        os.path.join(windir_norm, "syswow64", "bash.exe"),
+    }
+    return norm in wsl_shims
+
+
+def _resolve_windows_bash() -> str | None:
+    """Locate native Git Bash on Windows while avoiding the WSL System32 shim."""
+    which_bash = shutil.which("bash")
+    if which_bash and not _is_wsl_bash_shim(which_bash) and os.path.isfile(which_bash):
+        return which_bash
+
+    which_git = shutil.which("git")
+    if which_git:
+        git_path = Path(which_git).resolve()
+        # Typically <git_root>/cmd/git.exe, <git_root>/bin/git.exe, or <git_root>/mingw64/bin/git.exe.
+        for ancestor in (git_path.parent.parent, git_path.parent.parent.parent):
+            for rel in (("bin", "bash.exe"), ("usr", "bin", "bash.exe")):
+                cand = ancestor.joinpath(*rel)
+                if cand.is_file() and not _is_wsl_bash_shim(str(cand)):
+                    return str(cand)
+
+    candidates: list[Path] = []
+    program_files = os.environ.get("ProgramFiles")
+    if program_files:
+        pf = Path(program_files)
+        candidates.extend([pf / "Git" / "bin" / "bash.exe", pf / "Git" / "usr" / "bin" / "bash.exe"])
+    program_files_x86 = os.environ.get("ProgramFiles(x86)")
+    if program_files_x86:
+        pf86 = Path(program_files_x86)
+        candidates.extend([pf86 / "Git" / "bin" / "bash.exe", pf86 / "Git" / "usr" / "bin" / "bash.exe"])
+    local_app_data = os.environ.get("LocalAppData")
+    if local_app_data:
+        lad = Path(local_app_data)
+        candidates.extend([lad / "Programs" / "Git" / "bin" / "bash.exe", lad / "Programs" / "Git" / "usr" / "bin" / "bash.exe"])
+
+    for cand in candidates:
+        if cand.is_file() and not _is_wsl_bash_shim(str(cand)):
+            return str(cand)
+    return None
+
+
+def _is_windowsapps_dir(entry: str) -> bool:
+    """Return True when ``entry`` refers to the Microsoft Store WindowsApps alias directory."""
+    norm = entry.strip().strip('"').replace("/", "\\").lower()
+    return "microsoft\\windowsapps" in norm
+
+
+def _build_bash_env(
+    *,
+    using_git_bash: bool,
+    base_env: Mapping[str, str] | None = None,
+    sys_executable: str | None = None,
+    is_windows: bool | None = None,
+) -> dict[str, str]:
+    """Build the child environment for non-``read_only`` ``bash`` execution."""
+    env = dict(os.environ if base_env is None else base_env)
+    on_windows = (os.name == "nt") if is_windows is None else is_windows
+    if on_windows:
+        path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
+        raw_path = env.get(path_key, "")
+        entries = [e for e in raw_path.split(";") if e != ""]
+        first_wa_py = next(
+            (
+                i
+                for i, e in enumerate(entries)
+                if _is_windowsapps_dir(e)
+                and os.path.isfile(os.path.join(e.strip().strip('"'), "python.exe"))
+            ),
+            None,
+        )
+        first_wa = (
+            first_wa_py
+            if first_wa_py is not None
+            else next((i for i, e in enumerate(entries) if _is_windowsapps_dir(e)), None)
+        )
+        first_real = next(
+            (
+                i
+                for i, e in enumerate(entries)
+                if not _is_windowsapps_dir(e)
+                and os.path.isfile(os.path.join(e.strip().strip('"'), "python.exe"))
+            ),
+            None,
+        )
+        if first_real is not None:
+            # Leave PATH untouched unless a WindowsApps python.exe stub shadows the real Python.
+            if first_wa_py is not None and first_wa_py < first_real:
+                real_entry = entries.pop(first_real)
+                entries.insert(first_wa_py, real_entry)
+                env[path_key] = ";".join(entries)
+        else:
+            py_dir = str(Path(sys_executable or sys.executable).resolve().parent)
+            py_dir_cmp = os.path.normcase(os.path.normpath(py_dir))
+            already_present = any(
+                os.path.normcase(os.path.normpath(e.strip().strip('"'))) == py_dir_cmp
+                for e in entries
+            )
+            if not already_present:
+                if first_wa is not None:
+                    entries.insert(first_wa, py_dir)
+                else:
+                    entries.append(py_dir)
+                env[path_key] = ";".join(entries)
+        if using_git_bash:
+            env["MSYS_NO_PATHCONV"] = "1"
+            env["MSYS2_ARG_CONV_EXCL"] = "*"
+    return env
+
+
 def _parse_batch_query(raw_query: str) -> tuple[str, str, str | None, str | None, bool, bool]:
     """Parse a ``batch_search`` query without mangling regex backslashes.
 
@@ -588,6 +706,32 @@ def register_builtin_tools(
             argv = _split_raw_tokens(command)
             return await run_readonly_git(argv, target_cwd, clamped_timeout)
 
+        if os.name == "nt":
+            win_bash = _resolve_windows_bash()
+            if win_bash:
+                rc, stdout, stderr, timed_out = await asyncio.to_thread(
+                    _run_subprocess_sync,
+                    [win_bash, "-c", command],
+                    cwd=target_cwd,
+                    timeout_s=clamped_timeout,
+                    env=_build_bash_env(using_git_bash=True),
+                    shell=False,
+                )
+                return _format_process_output(
+                    rc, stdout, stderr, timed_out, clamped_timeout, MAX_BASH_OUTPUT_BYTES
+                )
+            rc, stdout, stderr, timed_out = await asyncio.to_thread(
+                _run_subprocess_sync,
+                command,
+                cwd=target_cwd,
+                timeout_s=clamped_timeout,
+                env=_build_bash_env(using_git_bash=False),
+                shell=True,
+            )
+            return _format_process_output(
+                rc, stdout, stderr, timed_out, clamped_timeout, MAX_BASH_OUTPUT_BYTES
+            )
+
         rc, stdout, stderr, timed_out = await asyncio.to_thread(
             _run_subprocess_sync,
             command,
@@ -779,20 +923,39 @@ def register_builtin_tools(
             loading="eager",
         )
     )
+    if registry.permission_mode == "read_only":
+        bash_description = (
+            "Read-only git query ONLY (NOT a shell). Accepts ONLY a single bare "
+            "'git <subcommand>' where subcommand is one of: status, log, diff, show, "
+            "ls-files, rev-parse, branch, grep. Forbidden: non-git commands, pipes (|), "
+            "chaining (&&, ;), redirection (>), '-C'. Use glob, grep, or read_file for "
+            "file inspection."
+        )
+        bash_command_description = (
+            "Single bare read-only git command, e.g. 'git status' or 'git log -n 5'."
+        )
+    else:
+        shell_hint = ""
+        if os.name == "nt":
+            if _resolve_windows_bash():
+                shell_hint = (
+                    " Uses Git Bash (POSIX shell syntax; use 'python' or 'py -3', not 'python3')."
+                )
+            else:
+                shell_hint = (
+                    " Uses Windows cmd.exe syntax (bash not found on host; use 'python' or 'py -3')."
+                )
+        bash_description = f"Execute a shell command inside the jailed workspace cwd.{shell_hint}"
+        bash_command_description = "Shell command to execute inside cwd."
+
     registry.register(
         ToolSpec(
             name="bash",
-            description=(
-                "Execute a command inside the jailed workspace cwd. "
-                "In read_only mode, use grep, glob, or read_file for file inspection and searching; "
-                "read_only bash allows ONLY bare read-only git subcommands "
-                "(status, log, diff, show, ls-files, rev-parse, branch, grep) "
-                "with NO pipes (|), chaining (;, &&), redirection (>), or 'git -C'."
-            ),
+            description=bash_description,
             parameters={
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string"},
+                    "command": {"type": "string", "description": bash_command_description},
                     "cwd": {"type": "string"},
                     "timeout_s": {
                         "type": "number",

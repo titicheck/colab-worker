@@ -25,6 +25,10 @@ from colab_worker.core.tools.builtins import (
     MAX_READ_BYTES,
     MAX_READ_LINES,
     MAX_SEARCH_BYTES,
+    _build_bash_env,
+    _is_windowsapps_dir,
+    _is_wsl_bash_shim,
+    _resolve_windows_bash,
     build_sanitized_git_env,
     validate_readonly_git_argv,
 )
@@ -273,9 +277,13 @@ def test_permission_modes_bash_git_and_coding_tools(tmp_path: Path) -> None:
     ro_tools = {t["function"]["name"]: t["function"] for t in reg_ro.openai_tools()}
     assert set(ro_tools) == {"read_file", "grep", "glob", "bash"}
     bash_desc = ro_tools["bash"]["description"]
-    assert "grep, glob, or read_file" in bash_desc
-    assert "bare read-only git" in bash_desc.lower()
-    assert "git -C" in bash_desc
+    assert "Execute a command" not in bash_desc
+    assert "NOT a shell" in bash_desc
+    assert "glob, grep, or read_file" in bash_desc
+    assert "bare 'git <subcommand>'" in bash_desc
+    assert "'-C'" in bash_desc
+    cmd_param_desc = ro_tools["bash"]["parameters"]["properties"]["command"]["description"]
+    assert "read-only git" in cmd_param_desc.lower()
 
     res_edit_denied = asyncio.run(
         reg_ro.call("edit_file", {"path": "hello.txt", "target": "alpha", "replacement": "x"})
@@ -316,8 +324,9 @@ def test_permission_modes_bash_git_and_coding_tools(tmp_path: Path) -> None:
     # verify mode: hides write tools, allows bash execution, truncates 16KB head+tail, handles timeout.
     reg_v = ToolRegistry(permission_mode="verify")
     register_builtin_tools(reg_v, [tmp_path])
-    v_names = {t["function"]["name"] for t in reg_v.openai_tools()}
-    assert v_names == {"read_file", "grep", "glob", "bash"}
+    v_tools = {t["function"]["name"]: t["function"] for t in reg_v.openai_tools()}
+    assert set(v_tools) == {"read_file", "grep", "glob", "bash"}
+    assert "Execute a shell command" in v_tools["bash"]["description"]
 
     res_ok = asyncio.run(
         reg_v.call("bash", {"command": f'"{sys.executable}" -c "print(\'verify_ok\')"'})
@@ -529,3 +538,116 @@ if __name__ == "__main__":
             assert "fail_tool" in err_res.output
 
     asyncio.run(_run())
+
+
+def test_windows_git_bash_resolution_and_verify_exec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import colab_worker.core.tools.builtins as builtins_mod
+
+    windir = os.environ.get("WINDIR") or r"C:\Windows"
+    assert _is_wsl_bash_shim(os.path.join(windir, "System32", "bash.exe")) is True
+    assert _is_wsl_bash_shim(os.path.join(windir, "Sysnative", "bash.exe")) is True
+    assert _is_wsl_bash_shim(os.path.join(windir, "SysWOW64", "bash.exe")) is True
+    assert _is_wsl_bash_shim(r"C:\Program Files\Git\bin\bash.exe") is False
+
+    # Mocked resolution skips WSL System32 shim and falls back cleanly when missing.
+    wsl_path = os.path.join(windir, "System32", "bash.exe")
+    monkeypatch.setattr(builtins_mod.shutil, "which", lambda cmd: wsl_path if cmd == "bash" else None)
+    monkeypatch.setattr(builtins_mod.os.path, "isfile", lambda p: False)
+    monkeypatch.setattr(Path, "is_file", lambda self: False)
+    assert _resolve_windows_bash() is None
+
+    monkeypatch.setattr(builtins_mod.os, "name", "nt")
+    reg_no_bash = ToolRegistry(permission_mode="verify")
+    register_builtin_tools(reg_no_bash, [tmp_path])
+    desc_no_bash = next(
+        t["function"]["description"] for t in reg_no_bash.openai_tools() if t["function"]["name"] == "bash"
+    )
+    assert "cmd.exe" in desc_no_bash
+
+    # Undo mocks for live Windows Git Bash verification when running on nt with Git Bash installed.
+    monkeypatch.undo()
+    if os.name == "nt":
+        resolved = _resolve_windows_bash()
+        assert resolved is not None and not _is_wsl_bash_shim(resolved)
+        reg_v = ToolRegistry(permission_mode="verify")
+        register_builtin_tools(reg_v, [tmp_path])
+        desc_bash = next(
+            t["function"]["description"] for t in reg_v.openai_tools() if t["function"]["name"] == "bash"
+        )
+        assert "Git Bash" in desc_bash
+        res = asyncio.run(reg_v.call("bash", {"command": "printf 'hi_posix\\n' | tr a-z A-Z"}))
+        assert not res.is_error
+        assert "HI_POSIX" in res.output
+
+        # End-to-end check: real python resolution + MSYS_NO_PATHCONV=1 preserves '/v1/models' verbatim.
+        res_py = asyncio.run(reg_v.call("bash", {"command": "python -c \"print('/v1/models')\""}))
+        assert not res_py.is_error
+        assert res_py.output.strip() == "/v1/models"
+
+
+def test_build_bash_env_windows_python_fallback_and_msys_guard(tmp_path: Path) -> None:
+    real_py_dir = tmp_path / "target_venv" / "Scripts"
+    real_py_dir.mkdir(parents=True)
+    (real_py_dir / "python.exe").write_bytes(b"")
+
+    wa_dir = tmp_path / "Users" / "demo" / "AppData" / "Local" / "Microsoft" / "WindowsApps"
+    wa_dir.mkdir(parents=True)
+    (wa_dir / "python.exe").write_bytes(b"")  # Simulated Microsoft Store 0-byte stub.
+
+    sys_py_dir = tmp_path / "worker_venv" / "Scripts"
+    sys_py_dir.mkdir(parents=True)
+    sys_py_exe = sys_py_dir / "python.exe"
+    sys_py_exe.write_bytes(b"")
+
+    assert _is_windowsapps_dir(str(wa_dir)) is True
+    assert _is_windowsapps_dir(str(real_py_dir)) is False
+
+    # (a) Untouched PATH when a real non-WindowsApps python.exe already exists.
+    existing_path = f"{real_py_dir};{wa_dir}"
+    env_a = _build_bash_env(
+        using_git_bash=False,
+        base_env={"Path": existing_path},
+        sys_executable=str(sys_py_exe),
+        is_windows=True,
+    )
+    assert env_a["Path"] == existing_path
+    assert "PATH" not in env_a  # Preserves original key casing without duplicates.
+    assert "MSYS_NO_PATHCONV" not in env_a
+
+    # (b) Inserts sys.executable dir immediately BEFORE WindowsApps when only stub exists.
+    stub_path = f"{tmp_path};{wa_dir};C:\\Other"
+    env_b = _build_bash_env(
+        using_git_bash=True,
+        base_env={"Path": stub_path},
+        sys_executable=str(sys_py_exe),
+        is_windows=True,
+    )
+    parts_b = env_b["Path"].split(";")
+    assert parts_b.index(str(sys_py_dir.resolve())) == parts_b.index(str(wa_dir)) - 1
+    assert "PATH" not in env_b
+    assert env_b["MSYS_NO_PATHCONV"] == "1"
+    assert env_b["MSYS2_ARG_CONV_EXCL"] == "*"
+
+    # (c) Appends when no WindowsApps entry exists and no real python.exe is present.
+    no_wa_path = f"{tmp_path};C:\\Other"
+    env_c = _build_bash_env(
+        using_git_bash=False,
+        base_env={"PATH": no_wa_path},
+        sys_executable=str(sys_py_exe),
+        is_windows=True,
+    )
+    assert env_c["PATH"].split(";")[-1] == str(sys_py_dir.resolve())
+
+    # (d) Promotes existing real python.exe ahead of a shadowing WindowsApps stub (without injecting sys_py_dir).
+    shadowed_path = f"{wa_dir};{real_py_dir};C:\\Other"
+    env_d = _build_bash_env(
+        using_git_bash=True,
+        base_env={"Path": shadowed_path},
+        sys_executable=str(sys_py_exe),
+        is_windows=True,
+    )
+    parts_d = env_d["Path"].split(";")
+    assert parts_d.index(str(real_py_dir)) == parts_d.index(str(wa_dir)) - 1
+    assert str(sys_py_dir.resolve()) not in parts_d

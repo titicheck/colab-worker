@@ -22,9 +22,9 @@ Layer 1 · Infra & Config profiles/     declarative <model>/{presets.json, <gpu>
 
 Key design properties:
 
-- **Single unified entry**: Every Mechanism calls `core/worker.py` and inherits hard `thinking_token_budget` clamping, 70% Prefix-Cache-safe batch context compaction, pre-call `core/schema.py` normalization, loop guards, and append-only Trajectory telemetry.
+- **Single unified entry**: Every Mechanism calls `core/worker.py` and inherits hard `thinking_token_budget` clamping, two-stage hybrid Prefix-Cache-safe context compaction (`85%` Stage-1 micro-compaction with `80%` anti-thrash escalation / `92%` Stage-2 LLM semantic handoff), pre-call `core/schema.py` normalization, loop guards, and append-only Trajectory telemetry.
 - **Two Execution Planes**: `local` executes tools against the caller's workspace over a remote inference URL; `remote` runs detached `nohup` snapshots against `127.0.0.1` on the Runtime Server host.
-- **Adaptive concurrency**: Gates request admission via `/v1/models` and Prometheus `/metrics` (`vllm:kv_cache_usage_perc < 0.80` and `vllm:num_requests_waiting == 0`), falling back to semaphore + HTTP 429 AIMD backoff when `/metrics` is absent.
+- **Adaptive concurrency**: Gates request admission via `/v1/models` and Prometheus `/metrics` using per-GPU watermarks loaded from `.env` (fallback conservative defaults: `vllm:kv_cache_usage_perc < 0.80` and `vllm:num_requests_waiting == 0` at high KV), falling back to semaphore + HTTP 429 AIMD backoff when `/metrics` is absent.
 - **Lean dependencies & zero private coupling**: Standard leaf dependencies (`openai`/`httpx`, `jsonschema`, official `mcp` Python SDK, system `ripgrep`), Claude/Codex 6 built-in primitives under explicit Permission Modes (`read_only`, `verify`, `coding`), and `eager`/`lazy` Tool Loading Modes.
 - **Lightweight Git tree**: Compile caches live exclusively as GitHub Releases Assets keyed by a multi-dimensional Compile Cache Key—never committed to Git.
 
@@ -40,7 +40,7 @@ colab-worker/
 │       ├── presets.json             # 4 native tiers (none / low / high / xhigh)
 │       ├── a100-40g.env             # [VERIFIED] A100 40GB AWQ-W4A16 profile
 │       ├── h100-80g.env             # [UNVERIFIED] H100 80GB FP8 profile
-│       └── g4-96g.env               # [VERIFIED] G4 96GB FP8 + NVFP4 KV baseline (Ticket 05 refines GPU_MEM_UTIL=auto & KV watermarks)
+│       └── g4-96g.env               # [VERIFIED] G4 96GB FP8 + NVFP4 KV (GPU_MEM_UTIL=auto, 0.88/0.82/0.75/4)
 ├── server/                          # serve_vllm.sh, cache_sync.sh (Release compile caches)
 ├── src/colab_worker/
 │   ├── __main__.py                  # python -m colab_worker entry point
@@ -50,9 +50,10 @@ colab-worker/
 │   └── interfaces/                  # cli.py (Phase 1), mcp_server.py (Phase 2)
 ├── tests/                           # Zero-CU offline unit + mock OpenAI + workflow + MCP tests
 └── docs/
+    ├── calibration-playbook.md      # Standardized 4-layer calibration SOP (model & GPU onboarding)
     ├── agents/                      # Repository conventions
     ├── adr/                         # Accepted architectural decisions
-    └── research/                    # Primary-source benchmarks & calibration ledger (§8)
+    └── research/                    # Primary-source benchmarks & calibration ledger (§§8, 10–11)
 ```
 
 ## Quick Start (CLI)
@@ -76,5 +77,6 @@ cw workflow --base-url http://127.0.0.1:8000/v1 --target-root . --preset qwen4-h
 - [docs/adr/0001-layered-architecture-and-mechanisms.md](docs/adr/0001-layered-architecture-and-mechanisms.md) — Four-layer unidirectional architecture and portable Mechanisms
 - [docs/adr/0002-tool-reuse-and-lean-dependencies.md](docs/adr/0002-tool-reuse-and-lean-dependencies.md) — Lean dependencies, tool reuse, Permission Modes, and schema normalization
 - [docs/adr/0003-decoupled-server-adaptive-concurrency-and-release-cache.md](docs/adr/0003-decoupled-server-adaptive-concurrency-and-release-cache.md) — Decoupled Runtime Server, adaptive concurrency, and Release compile caches
+- [docs/calibration-playbook.md](docs/calibration-playbook.md) — Standardized 4-layer calibration SOP for onboarding new models, quantizations, and GPU tiers
 - [docs/research/01-qwen4-multiturn-benchmark.md](docs/research/01-qwen4-multiturn-benchmark.md) — Qwen4-35B-A3B empirical calibration, concurrency sweeps, and failure modes
-- [docs/research/02-live-calibration-and-qwen38-27b.md](docs/research/02-live-calibration-and-qwen38-27b.md) — G4 96GB (`sm120`) live calibration, Qwen3.8-27B gate, Stage A/B evidence, 3-dir cache, and auditable parameter ledger
+- [docs/research/02-live-calibration-and-qwen38-27b.md](docs/research/02-live-calibration-and-qwen38-27b.md) — G4 96GB (`sm120`) live calibration, Qwen3.8-27B gate, Stage A/B evidence, 3-dir cache, Ticket 05 locked L1A/L1B defaults, and auditable parameter ledger

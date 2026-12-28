@@ -23,8 +23,10 @@ from colab_worker.core import (
     TrajectoryWriter,
     TurnMetrics,
     WorkerSummary,
+    build_compaction_summary_messages,
     clamp_budgets,
     compact_messages,
+    compact_messages_async,
     compute_watermarks,
     format_retry_diagnostic,
     normalize_arguments,
@@ -144,30 +146,33 @@ def test_schema_code_fence_and_finish_unwrap() -> None:
 
 def test_context_watermarks_262k_vs_131k() -> None:
     pol = ContextPolicy()
-    # 512K with 32768 max_tokens -> flat 0.70 / 0.85 dominates both stages
-    s1_512, s2_512 = compute_watermarks(524_288, 32_768, pol)
-    assert s1_512 == int(0.70 * 524_288)
-    assert s2_512 == int(0.85 * 524_288)
+    assert pol.stage1_eff_ratio == pytest.approx(0.85)
+    assert pol.stage2_eff_ratio == pytest.approx(0.92)
+    assert pol.reserve_safety_margin == 2048
+    assert pol.stage2_summary_max_tokens == 8192
+    assert pol.initial_bytes_per_token == pytest.approx(2.4)
+    assert TokenEstimator().bytes_per_token == pytest.approx(2.4)
 
-    # 262K with 28672 max_tokens -> Stage-1 hits flat 0.70, Stage-2 trims slightly to honor reserve
-    s1_262, s2_262 = compute_watermarks(262_144, 28_672, pol)
-    eff_cap_262 = 262_144 - 28_672 - 2048
-    assert s1_262 == int(0.70 * 262_144)
-    assert s2_262 == min(int(0.85 * 262_144), int(0.92 * eff_cap_262))
-    assert s2_262 == 212_910
-
-    # 131K with 36864 max_tokens -> reserve-aware cap tightens below flat ratios on both stages
+    # Monotonic eff_input_cap = max_model_len - max_tokens - 2048 across 131K / 262K / 512K.
     s1_131, s2_131 = compute_watermarks(131_072, 36_864, pol)
-    eff_cap = 131_072 - 36_864 - 2048
-    assert s1_131 == int(0.80 * eff_cap)
-    assert s2_131 == int(0.92 * eff_cap)
-    assert s1_131 < int(0.70 * 131_072)
-    assert s2_131 < int(0.85 * 131_072)
+    s1_262, s2_262 = compute_watermarks(262_144, 28_672, pol)
+    s1_512, s2_512 = compute_watermarks(524_288, 32_768, pol)
+
+    eff_131 = 131_072 - 36_864 - 2048
+    eff_262 = 262_144 - 28_672 - 2048
+    eff_512 = 524_288 - 32_768 - 2048
+
+    assert (s1_131, s2_131) == (int(0.85 * eff_131), int(0.92 * eff_131))
+    assert (s1_262, s2_262) == (int(0.85 * eff_262), int(0.92 * eff_262))
+    assert (s1_512, s2_512) == (int(0.85 * eff_512), int(0.92 * eff_512))
+    assert s1_131 < s1_262 < s1_512
+    assert s2_131 < s2_262 < s2_512
+    assert s1_131 < s2_131 and s1_262 < s2_262 and s1_512 < s2_512
 
 
 def test_token_estimator_dynamic_calibration() -> None:
-    est = TokenEstimator(bytes_per_token=3.2)
-    assert est.bytes_per_token == pytest.approx(3.2)
+    est = TokenEstimator()
+    assert est.bytes_per_token == pytest.approx(2.4)
     # First calibration updates directly
     ratio = est.calibrate(4000, 1000)
     assert ratio == pytest.approx(4.0)
@@ -225,16 +230,18 @@ def test_context_stage1_batch_edit_and_stage2_fallback() -> None:
     msgs = _build_conversation(num_turns=8, tool_len=6000)
     orig_snapshot = json.dumps(msgs, ensure_ascii=False)
     est = TokenEstimator(bytes_per_token=1.0)
-    # Choose window so Stage-1 triggers cleanly, leaving Stage-2 above compacted size.
+    # Choose window so Stage-1 (0.85 * eff_input_cap) triggers cleanly, leaving Stage-2 above compacted size.
     pol = ContextPolicy(keep_recent_turns=4, middle_head_chars=2000, middle_tail_chars=2000)
     full_tokens = est.estimate_messages(msgs)
-    max_len = int(full_tokens / 0.72)
+    max_len = int(full_tokens / 0.86) + 4096 + pol.reserve_safety_margin
 
     res = compact_messages(msgs, max_model_len=max_len, max_tokens=4096, estimator=est, policy=pol)
     # Original list was never mutated
     assert json.dumps(msgs, ensure_ascii=False) == orig_snapshot
     assert res.edited is True
     assert res.stage == 1
+    assert res.summarized is False
+    assert res.summary_fallback is False
     assert res.reasoning_stripped == 4  # turns 0..3 stripped, turns 4..7 preserved
     assert res.deduped_reads == 1  # turn 0 dup.py superseded by turn 2 dup.py
     assert res.trimmed_tool_outputs == 3  # turns 1, 2, 3 trimmed head+tail
@@ -255,10 +262,12 @@ def test_context_stage1_batch_edit_and_stage2_fallback() -> None:
         assert "reasoning" in res.messages[msg_idx]
 
     # Force Stage-2 emergency fallback by setting an artificially tight window.
-    s2_max_len = int(res.est_tokens_after / 0.90)
+    s2_max_len = int(res.est_tokens_after / 0.94) + 2048 + pol.reserve_safety_margin
     res_s2 = compact_messages(msgs, max_model_len=s2_max_len, max_tokens=2048, estimator=est, policy=pol)
     assert res_s2.edited is True
     assert res_s2.stage == 2
+    assert res_s2.summarized is False
+    assert res_s2.summary_fallback is True
     assert res_s2.reasoning_stripped == 6  # keeps only last 2 turns (6, 7)
     # Turn 4 (now middle under Stage-2) gets 750+750 head+tail trim
     t4_content = res_s2.messages[2 + 4 * 2 + 1]["content"]
@@ -267,6 +276,153 @@ def test_context_stage1_batch_edit_and_stage2_fallback() -> None:
     # Last 2 turns keep reasoning
     for turn_idx in (6, 7):
         assert "reasoning" in res_s2.messages[2 + turn_idx * 2]
+
+
+def test_context_async_hybrid_compaction_summary_and_fallbacks() -> None:
+    pol = ContextPolicy(keep_recent_turns=4, middle_head_chars=2000, middle_tail_chars=2000)
+    est = TokenEstimator(bytes_per_token=1.0)
+    msgs = _build_conversation(num_turns=8, tool_len=6000)
+    full_tokens = est.estimate_messages(msgs)
+
+    # 1. Strictly append-only below 0.85 * eff_input_cap
+    async def _never_called(summary_msgs, max_tok):
+        raise AssertionError("summarizer must not be called below Stage-2")
+
+    res_s0 = asyncio.run(
+        compact_messages_async(
+            msgs,
+            max_model_len=int(full_tokens / 0.50) + 4096 + pol.reserve_safety_margin,
+            max_tokens=4096,
+            estimator=est,
+            policy=pol,
+            summarizer=_never_called,
+        )
+    )
+    assert res_s0.stage == 0 and res_s0.edited is False and res_s0.messages is msgs
+
+    # 2. Stage-1 micro-compaction does NOT invoke summarizer
+    s1_max_len = int(full_tokens / 0.86) + 4096 + pol.reserve_safety_margin
+    res_s1 = asyncio.run(
+        compact_messages_async(
+            msgs,
+            max_model_len=s1_max_len,
+            max_tokens=4096,
+            estimator=est,
+            policy=pol,
+            summarizer=_never_called,
+        )
+    )
+    assert res_s1.stage == 1 and res_s1.edited is True and res_s1.summarized is False
+
+    # 3. Stage-2 happy path with assistant-starting kept tail (needs trailing user bridge)
+    s2_max_len = int(res_s1.est_tokens_after / 0.94) + 2048 + pol.reserve_safety_margin
+    captured_msgs: list[dict] = []
+    captured_max_tok: list[int] = []
+    handoff_body = (
+        "## Goal & Constraints\nAudit files.\n"
+        "## Verified Facts & Evidence (file:line)\nfile_1.py:1 clean.\n"
+        "## Eliminated Branches / Checked & Clean\ndup.py checked.\n"
+        "## Open Clues & Anomalies\nNone.\n"
+        "## Immediate Next Steps\nFinish review."
+    )
+
+    async def _ok_summarizer(summary_msgs, max_tok):
+        captured_msgs.extend(summary_msgs)
+        captured_max_tok.append(max_tok)
+        return handoff_body
+
+    res_s2 = asyncio.run(
+        compact_messages_async(
+            msgs,
+            max_model_len=s2_max_len,
+            max_tokens=2048,
+            estimator=est,
+            policy=pol,
+            summarizer=_ok_summarizer,
+        )
+    )
+    assert res_s2.stage == 2
+    assert res_s2.edited is True
+    assert res_s2.summarized is True
+    assert res_s2.summary_fallback is False
+    assert res_s2.summarized_message_count == 12  # 6 turns * 2 msgs
+    assert captured_max_tok == [8192]
+    # Summary prompt requests all 5 sections and strips raw reasoning
+    sys_prompt = captured_msgs[0]["content"]
+    for heading in (
+        "## Goal & Constraints",
+        "## Verified Facts & Evidence (file:line)",
+        "## Eliminated Branches / Checked & Clean",
+        "## Open Clues & Anomalies",
+        "## Immediate Next Steps",
+    ):
+        assert heading in sys_prompt
+    assert "long thinking" not in captured_msgs[1]["content"]
+
+    # Preserves system, Turn 0, handoff assistant, user bridge, and recent 2 assistant+tool turns
+    roles = [m["role"] for m in res_s2.messages]
+    assert roles == ["system", "user", "assistant", "user", "assistant", "tool", "assistant", "tool"]
+    assert res_s2.messages[1]["content"] == "Turn 0 task prompt."
+    assert "[CONTEXT COMPACTION HANDOFF" in res_s2.messages[2]["content"]
+    assert handoff_body in res_s2.messages[2]["content"]
+    assert "reasoning" in res_s2.messages[4]
+    assert "reasoning" in res_s2.messages[6]
+
+    # 4. Stage-2 happy path when kept tail starts with a user message (no duplicate user bridge)
+    msgs_user_tail = _build_conversation(num_turns=6, tool_len=6000)
+    msgs_user_tail.append({"role": "user", "content": "Follow-up A"})
+    msgs_user_tail.append({"role": "assistant", "content": "Answer A"})
+    res_s1_u = compact_messages(msgs_user_tail, max_model_len=int(est.estimate_messages(msgs_user_tail) / 0.86) + 4096 + 2048, max_tokens=4096, estimator=est, policy=pol)
+    res_s2_u = asyncio.run(
+        compact_messages_async(
+            msgs_user_tail,
+            max_model_len=int(res_s1_u.est_tokens_after / 0.94) + 2048 + 2048,
+            max_tokens=2048,
+            estimator=est,
+            policy=pol,
+            summarizer=_ok_summarizer,
+        )
+    )
+    assert res_s2_u.summarized is True
+    assert [m["role"] for m in res_s2_u.messages] == ["system", "user", "assistant", "user", "assistant"]
+    assert res_s2_u.messages[3]["content"] == "Follow-up A"
+
+    # 5. build_compaction_summary_messages respects max_input_chars
+    capped = build_compaction_summary_messages(msgs[2:14], max_input_chars=2500)
+    assert len(capped[1]["content"]) <= 2500
+
+    # 6. Fail-closed fallback on summarizer exception
+    async def _boom_summarizer(summary_msgs, max_tok):
+        raise RuntimeError("backend down")
+
+    res_err = asyncio.run(
+        compact_messages_async(
+            msgs,
+            max_model_len=s2_max_len,
+            max_tokens=2048,
+            estimator=est,
+            policy=pol,
+            summarizer=_boom_summarizer,
+        )
+    )
+    assert res_err.stage == 2 and res_err.summarized is False and res_err.summary_fallback is True
+    assert len(res_err.messages[2 + 4 * 2 + 1]["content"]) < 1600
+
+    # 7. Fail-closed fallback on empty/whitespace summary
+    async def _empty_summarizer(summary_msgs, max_tok):
+        return "   \n  "
+
+    res_empty = asyncio.run(
+        compact_messages_async(
+            msgs,
+            max_model_len=s2_max_len,
+            max_tokens=2048,
+            estimator=est,
+            policy=pol,
+            summarizer=_empty_summarizer,
+        )
+    )
+    assert res_empty.stage == 2 and res_empty.summarized is False and res_empty.summary_fallback is True
 
 
 # ---------------------------------------------------------------------------
@@ -658,3 +814,199 @@ def test_client_unified_timeout_defaults_and_budget_saturated_tolerance(tmp_path
         latency_s=0.1,
     )
     assert resp_none.budget_saturated is False
+
+
+def test_profile_registry_compaction_preset(tmp_path: Path) -> None:
+    model_dir = tmp_path / "profiles" / "acme-model"
+    model_dir.mkdir(parents=True)
+    (model_dir / "presets.json").write_text(
+        json.dumps(
+            {
+                "compaction_preset": "acme-fast",
+                "presets": {
+                    "acme-fast": {"max_tokens": 4096, "temperature": 0.2},
+                    "acme-deep": {"max_tokens": 32768, "thinking_token_budget": 8192},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg = ProfileRegistry(tmp_path / "profiles")
+    assert reg.get_compaction_preset("acme-deep") == "acme-fast"
+    assert reg.get_compaction_preset("acme-fast") == "acme-fast"
+    assert reg.get_compaction_preset("missing") is None
+
+    # Unregistered target returns None safely.
+    reg.register_preset(PresetSpec(name="orphan", max_tokens=2048), compaction_preset="does-not-exist")
+    assert reg.get_compaction_preset("orphan") is None
+
+    # Registered target via register_preset().
+    reg.register_preset(PresetSpec(name="custom-fast", max_tokens=4096))
+    reg.register_preset(PresetSpec(name="custom-main", max_tokens=16384), compaction_preset="custom-fast")
+    assert reg.get_compaction_preset("custom-main") == "custom-fast"
+
+    # Real repo profile declares qwen4-low compaction preset and locked Ticket 05 stop-loss budgets.
+    real_presets_path = Path(__file__).resolve().parents[1] / "profiles" / "qwen4-35b-a3b" / "presets.json"
+    real_reg = ProfileRegistry(auto_discover=False)
+    real_reg.load_presets_file(real_presets_path)
+    for tier in ("qwen4-none", "qwen4-low", "qwen4-high", "qwen4-xhigh"):
+        assert real_reg.get_compaction_preset(tier) == "qwen4-low"
+    assert real_reg.get_preset("qwen4-none").thinking_token_budget is None
+    assert real_reg.get_preset("qwen4-none").max_tokens == 4096
+    assert real_reg.get_preset("qwen4-low").thinking_token_budget == 24576
+    assert real_reg.get_preset("qwen4-low").max_tokens == 40960
+    assert real_reg.get_preset("qwen4-high").thinking_token_budget == 32768
+    assert real_reg.get_preset("qwen4-high").max_tokens == 49152
+    assert real_reg.get_preset("qwen4-xhigh").thinking_token_budget == 49152
+    assert real_reg.get_preset("qwen4-xhigh").max_tokens == 65536
+
+
+def test_context_upgrades_goal_utf8_handoff_antithrash_and_fallback_trim() -> None:
+    from colab_worker.core.context import _cap_summary_entries, _utf8_len
+
+    pol = ContextPolicy()
+    assert pol.stage1_relief_ratio == pytest.approx(0.80)
+    assert pol.stage2_summary_thinking_cap == 4096
+    assert pol.stage2_goal_max_bytes == 8192
+
+    # Upgrade A: Turn-0 <task_goal> included and capped to 8192 UTF-8 bytes.
+    oversized_goal = "目标" * 3000  # 18,000 UTF-8 bytes
+    sample_middle = [
+        {"role": "assistant", "content": "Checked module A."},
+        {"role": "user", "content": "Continue."},
+    ]
+    goal_msgs = build_compaction_summary_messages(sample_middle, goal_prompt=oversized_goal)
+    user_text = goal_msgs[1]["content"]
+    assert user_text.index("<task_goal>") < user_text.index("<history>")
+    inner_goal = user_text.split("<task_goal>\n", 1)[1].split("\n</task_goal>", 1)[0]
+    assert _utf8_len(inner_goal) <= 8192
+
+    # Upgrade B1: Strict UTF-8 byte capping on dense CJK text.
+    cjk_msgs = [
+        {"role": "assistant", "content": "中文审计记录" * 500},
+        {"role": "tool", "tool_call_id": "c1", "content": "详细证据行" * 500},
+    ]
+    cjk_capped = build_compaction_summary_messages(
+        cjk_msgs,
+        goal_prompt="排查全部中文注释里的边界问题" * 200,
+        max_input_bytes=3000,
+    )
+    assert _utf8_len(cjk_capped[1]["content"]) <= 3000
+
+    # Upgrade B2: Protect existing [CONTEXT COMPACTION HANDOFF ...] entries before ordinary blobs.
+    prior_handoff = (
+        "[1] ASSISTANT\n"
+        "[CONTEXT COMPACTION HANDOFF — 10 earlier messages summarized]\n"
+        "## Goal & Constraints\nKeep critical evidence intact.\n"
+        "## Verified Facts & Evidence (file:line)\nfoo.py:42 verified."
+    )
+    ordinary_1 = "[2] TOOL (read_file, id=t1)\n" + ("X" * 4000)
+    ordinary_2 = "[3] TOOL (read_file, id=t2)\n" + ("Y" * 4000)
+    capped_entries = _cap_summary_entries([prior_handoff, ordinary_1, ordinary_2], max_input_bytes=1200)
+    assert _utf8_len(capped_entries) <= 1200
+    assert prior_handoff in capped_entries
+    assert "...[truncated " in capped_entries
+
+    # Upgrade A + Upgrade D: Stage-1 anti-thrash escalates to Stage-2 when est_after >= 0.80 * eff_input_cap
+    # even though est_after < 0.92 * eff_input_cap!
+    msgs = _build_conversation(num_turns=8, tool_len=600)
+    est = TokenEstimator(bytes_per_token=1.0)
+    s1_only, _, _, _ = (
+        compact_messages(
+            msgs,
+            max_model_len=int(est.estimate_messages(msgs) / 0.86) + 2048 + pol.reserve_safety_margin,
+            max_tokens=2048,
+            estimator=est,
+            policy=pol,
+        ).messages,
+        0,
+        0,
+        0,
+    )
+    # Build a case where Stage-1 saves only a small amount (<5%) so est_after sits between 0.80 and 0.92.
+    tiny_save_msgs: list[dict] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Exact Turn-0 user goal for compaction."},
+    ]
+    for i in range(6):
+        tiny_save_msgs.append(
+            {
+                "role": "assistant",
+                "content": f"Step {i} " + ("a" * 3000),
+                "tool_calls": [
+                    {
+                        "id": f"tc_{i}",
+                        "type": "function",
+                        "function": {"name": "grep", "arguments": "{}"},
+                    }
+                ],
+            }
+        )
+        # Body length <= 4000 chars so Stage-1 cannot trim it; only small reasoning on oldest turns.
+        tiny_save_msgs.append(
+            {"role": "tool", "tool_call_id": f"tc_{i}", "content": f"out_{i}_" + ("b" * 3500)}
+        )
+    tiny_save_msgs[2]["reasoning"] = "r" * 400  # small savings only
+    before_est = est.estimate_messages(tiny_save_msgs)
+    # Set max_model_len so eff_input_cap makes before_est ~ 0.86 and after_est ~ 0.85 (> 0.80, < 0.92).
+    eff_target = int(before_est / 0.86)
+    thrash_max_len = eff_target + 2048 + pol.reserve_safety_margin
+    seen_summary_user: list[str] = []
+
+    async def _capture_summarizer(summary_msgs, max_tok):
+        seen_summary_user.append(summary_msgs[1]["content"])
+        return "## Goal & Constraints\nKept goal.\n## Verified Facts & Evidence (file:line)\nDone."
+
+    res_escalated = asyncio.run(
+        compact_messages_async(
+            tiny_save_msgs,
+            max_model_len=thrash_max_len,
+            max_tokens=2048,
+            estimator=est,
+            policy=pol,
+            summarizer=_capture_summarizer,
+            summary_output_reserve=12288,
+        )
+    )
+    assert res_escalated.stage == 2
+    assert res_escalated.summarized is True
+    assert seen_summary_user
+    assert "<task_goal>\nExact Turn-0 user goal for compaction.\n</task_goal>" in seen_summary_user[0]
+
+    # Pass-3 Guard #2: fallback-branch tail-trim parity when oversized recent tool output pushes est_s2 >= stage2.
+    fb_msgs: list[dict] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Turn 0"},
+    ]
+    for i in range(4):
+        fb_msgs.append(
+            {
+                "role": "assistant",
+                "content": f"s{i}",
+                "tool_calls": [
+                    {"id": f"f{i}", "type": "function", "function": {"name": "read_file", "arguments": f'{{"path":"p{i}.py"}}'}}
+                ],
+            }
+        )
+        fb_msgs.append(
+            {"role": "tool", "tool_call_id": f"f{i}", "content": f"H{i}_" + ("Q" * 12000) + f"_T{i}"}
+        )
+    fb_est = TokenEstimator(bytes_per_token=1.0)
+    fb_res = asyncio.run(
+        compact_messages_async(
+            fb_msgs,
+            max_model_len=22000,
+            max_tokens=2048,
+            estimator=fb_est,
+            policy=pol,
+            summarizer=None,
+        )
+    )
+    assert fb_res.stage == 2
+    assert fb_res.summary_fallback is True
+    # The very last kept-tail tool message (originally 12,000+ chars) must have been trimmed to 750+750.
+    assert "...[truncated " in fb_res.messages[-1]["content"]
+    assert len(fb_res.messages[-1]["content"]) < 2000
+    assert fb_res.messages[-1]["content"].startswith("H3_")
+    assert fb_res.messages[-1]["content"].endswith("_T3")
+    _ = s1_only
