@@ -18,16 +18,21 @@ from pathlib import Path
 from typing import Any
 
 from colab_worker.core.client import InferenceClient, ProfileRegistry
-from colab_worker.core.tools.builtins import ProcessTracker, register_builtin_tools
+from colab_worker.core.tools.builtins import _ACTIVE_PROCESS_TRACKER, register_builtin_tools
 from colab_worker.core.tools.registry import PermissionMode, ToolRegistry
 from colab_worker.core.trajectory import TrajectoryWriter, WorkerSummary, summarize_workers
 from colab_worker.core.worker import (
     AdaptiveConcurrencyController,
     RuntimeHooks,
+    WorkerExecutionError,
     WorkerPolicy,
     WorkerResult,
-    get_concurrency_controller,
     run_worker,
+)
+from colab_worker.mechanisms.dispatch import (
+    _await_any,
+    mechanism_context,
+    run_concurrent_fail_fast,
 )
 
 _DENIED_RE = re.compile(
@@ -95,7 +100,6 @@ class _LazyAwaitable:
     def __init__(self, factory: Callable[[], Awaitable[Any]]) -> None:
         self._factory = factory
         self._task: asyncio.Task[Any] | None = None
-        self._done = False
         self._has_result = False
         self._result: Any = None
         self._error: BaseException | None = None
@@ -107,13 +111,14 @@ class _LazyAwaitable:
             raise self._error
         try:
             value = await self._factory()
+        except asyncio.CancelledError:
+            self._task = None
+            raise
         except BaseException as exc:
             self._error = exc
-            self._done = True
             raise
         self._result = value
         self._has_result = True
-        self._done = True
         return value
 
     def __await__(self) -> Any:
@@ -121,7 +126,7 @@ class _LazyAwaitable:
             return self._return_cached().__await__()
         if self._error is not None:
             return self._raise_cached().__await__()
-        if self._task is None:
+        if self._task is None or self._task.cancelled():
             self._task = asyncio.create_task(self._run())
         return self._task.__await__()
 
@@ -163,9 +168,11 @@ class _BudgetScope:
                 f"Time budget exceeded: max_seconds={self.max_seconds}s."
             )
 
-    def record_worker(self, input_tokens: int, output_tokens: int) -> None:
+    def record_tokens(self, input_tokens: int, output_tokens: int) -> None:
         self.input_tokens += input_tokens
         self.output_tokens += output_tokens
+
+    def check_token_budget(self) -> None:
         if self.max_tokens is not None and self.total_tokens > self.max_tokens:
             raise BudgetExceeded(
                 f"Token budget exceeded: {self.total_tokens}/{self.max_tokens} tokens used."
@@ -200,8 +207,10 @@ def _format_tokens(input_tokens: int, output_tokens: int) -> dict[str, int]:
 
 
 def _summary_token_totals(summary: WorkerSummary) -> tuple[int, int]:
-    input_tokens = sum(t.prompt_tokens for t in summary.turns)
-    output_tokens = sum(t.completion_tokens for t in summary.turns)
+    input_tokens = sum(t.prompt_tokens for t in summary.turns) + summary.compaction_prompt_tokens
+    output_tokens = (
+        sum(t.completion_tokens for t in summary.turns) + summary.compaction_completion_tokens
+    )
     return input_tokens, output_tokens
 
 
@@ -240,12 +249,6 @@ def _call_budget_target(fn: Callable[..., Any], scope: _BudgetScope) -> Any:
     return fn()
 
 
-async def _await_any(value: Any) -> Any:
-    if inspect.isawaitable(value):
-        return await value
-    return value
-
-
 def _build_multiturn_prompt(
     standing_prompt: str | None,
     history: list[tuple[str, str]],
@@ -264,55 +267,16 @@ def _build_multiturn_prompt(
     return "\n\n".join(p for p in parts if p)
 
 
-async def _run_concurrent_fail_fast(
-    items: Sequence[Any],
-    fn: Callable[[Any], Any],
-) -> list[Any]:
-    if not items:
-        return []
-
-    tasks: list[asyncio.Task[Any]] = []
-    try:
-        for item in items:
-            raw = fn(item)
-            tasks.append(asyncio.create_task(_await_any(raw)))
-
-        done, pending = await asyncio.wait(
-            tasks,
-            return_when=asyncio.FIRST_EXCEPTION,
-        )
-        first_exc: BaseException | None = None
-        for task in tasks:
-            if task in done and not task.cancelled():
-                exc = task.exception()
-                if exc is not None:
-                    first_exc = exc
-                    break
-
-        if first_exc is not None:
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-            raise first_exc
-
-        return [task.result() for task in tasks]
-    except BaseException:
-        remaining = [task for task in tasks if not task.done()]
-        for task in remaining:
-            task.cancel()
-        if remaining:
-            await asyncio.gather(*remaining, return_exceptions=True)
-        raise
-
-
 class _AgentHandle:
     """Lazy handle supporting either single-use ``await a`` or multi-turn ``await a(prompt)``."""
 
     def __init__(
         self,
         *,
-        executor: Callable[[str, dict[str, Any] | None, str, str, str], Awaitable[WorkerResult]],
+        executor: Callable[
+            [str, dict[str, Any] | None, str, str, str, _AgentHandle | None],
+            Awaitable[WorkerResult],
+        ],
         prompt: str | None,
         schema: dict[str, Any] | None,
         role: str,
@@ -364,8 +328,8 @@ class _AgentHandle:
                     self._role,
                     self._operator,
                     self._preset,
+                    self,
                 )
-                self._record_usage(res.summary)
                 return res.result if self._default_schema is not None else res.text
 
             self._single_awaitable = _LazyAwaitable(_run_once)
@@ -398,8 +362,8 @@ class _AgentHandle:
                     self._role,
                     self._operator,
                     self._preset,
+                    self,
                 )
-                self._record_usage(res.summary)
                 self._history.append((turn_prompt, res.text))
                 return res.result if parsed_schema is not None else res.text
 
@@ -454,320 +418,355 @@ async def run_workflow(
     resolved_root = str(Path(target_root).resolve())
     effective_roots = allowed_roots if allowed_roots is not None else [target_root]
 
-    active_controller = (
-        controller
-        if controller is not None
-        else get_concurrency_controller(base_url)  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    )
-    policy_flush = (
-        policy.trajectory_flush_each_turn
-        if policy is not None
-        else True  # [UNVERIFIED] — see docs/research/01-qwen4-multiturn-benchmark.md §8
-    )
-
-    owns_writer = trajectory_path is not None and trajectory_writer is None
-    active_writer = (
-        TrajectoryWriter(trajectory_path, flush_each_turn=policy_flush)
-        if owns_writer and trajectory_path is not None
-        else trajectory_writer
-    )
-    if active_writer is not None and active_writer.flush_each_turn != policy_flush:
-        active_writer.flush_each_turn = policy_flush
-
-    base_hooks = hooks or RuntimeHooks()
-    shared_tracker = (
-        base_hooks.process_tracker
-        if base_hooks.process_tracker is not None
-        else ProcessTracker()
-    )
-    effective_hooks = replace(base_hooks, process_tracker=shared_tracker)
-
-    if registry is not None:
-        tool_registry = registry
-    else:
-        tool_registry = ToolRegistry(permission_mode=permission_mode)
-        register_builtin_tools(
-            tool_registry,
-            effective_roots,
-            include_batch_search_alias=include_batch_search_alias,
-            shell_mode=effective_hooks.shell_mode,
-            process_tracker=shared_tracker,
-        )
-
-    logs: list[str] = []
-    output_buf = io.StringIO()
-    workers: list[WorkerSummary] = []
-    workflow_input_tokens = 0
-    workflow_output_tokens = 0
-    current_phase = ""
-    active_budgets: contextvars.ContextVar[tuple[_BudgetScope, ...]] = contextvars.ContextVar(
-        f"colab_worker_budgets_{conversation_id}",
-        default=(),
-    )
-
-    terminal_status = "error"
-    terminal_error: str | None = None
-
-    def _emit(event: dict[str, Any]) -> None:
-        if active_writer is None:
-            return
-        active_writer.record(event)
-
-    def _phase(name: str) -> None:
-        nonlocal current_phase
-        current_phase = str(name)
-        line = f"[phase] {current_phase}"
-        logs.append(line)
-        _emit({"event": "phase", "phase": current_phase, "conversation_id": conversation_id})
-        if on_phase is not None:
-            on_phase(current_phase)
-
-    def _log(*items: Any) -> None:
-        line = " ".join(str(item) for item in items)
-        logs.append(line)
-        _emit({"event": "log", "message": line, "phase": current_phase, "conversation_id": conversation_id})
-        if on_log is not None:
-            on_log(line)
-
-    def _captured_print(
-        *objects: Any,
-        sep: str = " ",
-        end: str = "\n",
-        file: Any = None,
-        flush: bool = False,
-    ) -> None:
-        if file is not None:
-            builtins.print(*objects, sep=sep, end=end, file=file, flush=flush)
-            return
-        output_buf.write(sep.join(str(obj) for obj in objects))
-        output_buf.write(end)
-
-    async def _execute_agent(
-        effective_prompt: str,
-        parsed_schema: dict[str, Any] | None,
-        role: str,
-        operator: str,
-        preset: str,
-    ) -> WorkerResult:
-        nonlocal workflow_input_tokens, workflow_output_tokens
-
-        scopes = active_budgets.get()
-        for scope in scopes:
-            scope.check_before_agent()
-        for scope in scopes:
-            scope.agent_count += 1
-
-        res = await run_worker(
-            base_url=base_url,
-            target_root=target_root,
-            preset=preset,
-            prompt=effective_prompt,
-            json_schema=parsed_schema,
-            permission_mode=permission_mode,
-            registry=registry,
-            policy=policy,
-            role=role,
-            operator=operator,
-            allowed_roots=effective_roots,
-            include_batch_search_alias=include_batch_search_alias,
-            profile_registry=profile_registry,
-            client=client,
-            controller=active_controller,
-            trajectory_writer=active_writer,
-            api_key=api_key,
-            model=model,
-            hooks=effective_hooks,
-        )
-        workers.append(res.summary)
-        inp, out = _summary_token_totals(res.summary)
-        workflow_input_tokens += inp
-        workflow_output_tokens += out
-        for scope in scopes:
-            scope.record_worker(inp, out)
-        return res
-
-    def _agent(
-        prompt: str | None = None,
-        schema: dict[str, Any] | str | None = None,
-        role: str | None = None,
-        type_name: str = "self",
-        workspace: str = "inherit",
-        model: str | None = None,
-    ) -> _AgentHandle:
-        del workspace  # Inherit workflow target_root without mutating unrelated workspaces.
-        parsed_schema = _parse_schema(schema)
-        resolved_preset = _resolve_preset(model, default_preset, model_map)
-        effective_role = role or type_name or "worker"
-        effective_operator = role or type_name or "workflow_agent"
-        return _AgentHandle(
-            executor=_execute_agent,
-            prompt=prompt,
-            schema=parsed_schema,
-            role=effective_role,
-            operator=effective_operator,
-            preset=resolved_preset,
-        )
-
-    def _parallel(items: Iterable[Any], fn: Callable[[Any], Any]) -> _LazyAwaitable:
-        item_list = list(items)
-        return _LazyAwaitable(lambda: _run_concurrent_fail_fast(item_list, fn))
-
-    def _pipeline(items: Iterable[Any], fn: Callable[[Any], Any]) -> _LazyAwaitable:
-        item_list = list(items)
-
-        async def _run_sequential() -> list[Any]:
-            results: list[Any] = []
-            for item in item_list:
-                results.append(await _await_any(fn(item)))
-            return results
-
-        return _LazyAwaitable(_run_sequential)
-
-    def _call_tool(name: str, **kwargs: Any) -> _LazyAwaitable:
-        async def _run_tool() -> Any:
-            res = await tool_registry.call(name, kwargs)
-            if res.is_error:
-                msg = res.error_message or res.output
-                raise ToolError(tool=name, message=msg, denied=_is_denied_error(msg))
-            return res.output
-
-        return _LazyAwaitable(_run_tool)
-
-    def _tokens_used(target: Any = None) -> dict[str, int]:
-        if target is None:
-            return _format_tokens(workflow_input_tokens, workflow_output_tokens)
-        if isinstance(target, _AgentHandle):
-            return _format_tokens(target.input_tokens, target.output_tokens)
-        if isinstance(target, _BudgetScope):
-            return _format_tokens(target.input_tokens, target.output_tokens)
-        raise TypeError(
-            f"tokens_used() expected None, an agent handle, or a budget scope, got {type(target).__name__}."
-        )
-
-    def _with_budget(
-        target: Any,
-        max_tokens: int | None = None,
-        max_agents: int | None = None,
-        max_seconds: float | None = None,
-        *,
-        timeout: float | None = None,
-    ) -> _LazyAwaitable:
-        if max_seconds is not None and timeout is not None:
-            effective_timeout: float | None = min(max_seconds, timeout)
-        elif max_seconds is not None:
-            effective_timeout = max_seconds
+    async with mechanism_context(
+        base_url,
+        policy=policy,
+        client=client,
+        controller=controller,
+        trajectory_path=trajectory_path,
+        trajectory_writer=trajectory_writer,
+        api_key=api_key,
+        hooks=hooks,
+    ) as (active_controller, active_writer, effective_hooks, shared_tracker):
+        if registry is not None:
+            tool_registry = registry
         else:
-            effective_timeout = timeout
-
-        async def _run_scoped() -> Any:
-            scope = _BudgetScope(
-                max_tokens=max_tokens,
-                max_agents=max_agents,
-                max_seconds=effective_timeout,
+            tool_registry = ToolRegistry(permission_mode=permission_mode)
+            register_builtin_tools(
+                tool_registry,
+                effective_roots,
+                include_batch_search_alias=include_batch_search_alias,
+                shell_mode=effective_hooks.shell_mode,
+                process_tracker=shared_tracker,
             )
-            token = active_budgets.set((*active_budgets.get(), scope))
-            try:
-                if inspect.isawaitable(target):
-                    coro = _await_any(target)
-                elif callable(target):
-                    coro = _await_any(_call_budget_target(target, scope))
-                else:
-                    coro = _await_any(target)
 
-                if effective_timeout is not None:
-                    try:
-                        value = await asyncio.wait_for(coro, timeout=effective_timeout)
-                    except TimeoutError as exc:
-                        raise BudgetExceeded(
-                            f"Time budget exceeded: max_seconds={effective_timeout}s."
-                        ) from exc
-                else:
-                    value = await coro
-
-                if max_tokens is not None and scope.total_tokens > max_tokens:
-                    raise BudgetExceeded(
-                        f"Token budget exceeded: {scope.total_tokens}/{max_tokens} tokens used."
-                    )
-                return value
-            finally:
-                active_budgets.reset(token)
-
-        return _LazyAwaitable(_run_scoped)
-
-    script_globals: dict[str, Any] = {
-        "__name__": "__workflow__",
-        "__file__": filename,
-        "args": dict(args) if args is not None else {},
-        "WORKSPACES": (resolved_root,),
-        "CONVERSATION_ID": conversation_id,
-        "STEP_INDEX": 0,
-        "phase": _phase,
-        "log": _log,
-        "print": _captured_print,
-        "agent": _agent,
-        "parallel": _parallel,
-        "pipeline": _pipeline,
-        "call_tool": _call_tool,
-        "tokens_used": _tokens_used,
-        "with_budget": _with_budget,
-        "BudgetExceeded": BudgetExceeded,
-        "ToolError": ToolError,
-        "WorkflowError": WorkflowError,
-    }
-
-    try:
-        code = compile(source, filename, "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
-        maybe_coro = eval(code, script_globals)
-        if inspect.iscoroutine(maybe_coro):
-            value = await maybe_coro
-        else:
-            value = maybe_coro
-        if value is None and "result" in script_globals:
-            value = script_globals["result"]
-        terminal_status = "ok"
-        summary = summarize_workers(workers)
-        return WorkflowResult(
-            status="ok",
-            value=value,
-            output=output_buf.getvalue(),
-            logs=logs,
-            workers=workers,
-            summary=summary,
-            elapsed_s=time.monotonic() - started,
-            trajectory_path=str(active_writer.path) if active_writer is not None else None,
+        logs: list[str] = []
+        output_buf = io.StringIO()
+        workers: list[WorkerSummary] = []
+        workflow_input_tokens = 0
+        workflow_output_tokens = 0
+        current_phase = ""
+        active_budgets: contextvars.ContextVar[tuple[_BudgetScope, ...]] = contextvars.ContextVar(
+            f"colab_worker_budgets_{conversation_id}",
+            default=(),
         )
-    except BaseException as exc:
-        shared_tracker.kill_all()
-        if isinstance(exc, asyncio.CancelledError):
+
+        terminal_status = "error"
+        terminal_error: str | None = None
+        traj_flush = policy.trajectory_flush_each_turn if policy is not None else True
+
+        def _emit(event: dict[str, Any]) -> None:
+            if active_writer is None:
+                return
+            active_writer.record(event, flush=traj_flush)
+
+        def _phase(name: str) -> None:
+            nonlocal current_phase
+            current_phase = str(name)
+            line = f"[phase] {current_phase}"
+            logs.append(line)
+            _emit({"event": "phase", "phase": current_phase, "conversation_id": conversation_id})
+            if on_phase is not None:
+                on_phase(current_phase)
+
+        def _log(*items: Any) -> None:
+            line = " ".join(str(item) for item in items)
+            logs.append(line)
+            _emit({"event": "log", "message": line, "phase": current_phase, "conversation_id": conversation_id})
+            if on_log is not None:
+                on_log(line)
+
+        def _captured_print(
+            *objects: Any,
+            sep: str = " ",
+            end: str = "\n",
+            file: Any = None,
+            flush: bool = False,
+        ) -> None:
+            if file is not None:
+                builtins.print(*objects, sep=sep, end=end, file=file, flush=flush)
+                return
+            output_buf.write(sep.join(str(obj) for obj in objects))
+            output_buf.write(end)
+
+        async def _execute_agent(
+            effective_prompt: str,
+            parsed_schema: dict[str, Any] | None,
+            role: str,
+            operator: str,
+            preset: str,
+            agent_handle: _AgentHandle | None = None,
+        ) -> WorkerResult:
+            nonlocal workflow_input_tokens, workflow_output_tokens
+
+            scopes = active_budgets.get()
+            for scope in scopes:
+                scope.check_before_agent()
+            for scope in scopes:
+                scope.agent_count += 1
+
+            captured_summary: WorkerSummary | None = None
+            outer_on_summary = effective_hooks.on_summary
+
+            def _on_summary(ws: WorkerSummary) -> None:
+                nonlocal captured_summary
+                captured_summary = ws
+                if outer_on_summary is not None:
+                    outer_on_summary(ws)
+
+            worker_hooks = replace(effective_hooks, on_summary=_on_summary)
+            res: WorkerResult | None = None
+            try:
+                res = await run_worker(
+                    base_url=base_url,
+                    target_root=target_root,
+                    preset=preset,
+                    prompt=effective_prompt,
+                    json_schema=parsed_schema,
+                    permission_mode=permission_mode,
+                    registry=registry,
+                    policy=policy,
+                    role=role,
+                    operator=operator,
+                    allowed_roots=effective_roots,
+                    include_batch_search_alias=include_batch_search_alias,
+                    profile_registry=profile_registry,
+                    client=client,
+                    controller=active_controller,
+                    trajectory_writer=active_writer,
+                    api_key=api_key,
+                    model=model,
+                    hooks=worker_hooks,
+                )
+            except WorkerExecutionError as exc:
+                if captured_summary is None:
+                    captured_summary = exc.summary
+                raise
+            finally:
+                final_summary = (
+                    captured_summary
+                    if captured_summary is not None
+                    else (res.summary if res is not None else None)
+                )
+                if final_summary is not None:
+                    workers.append(final_summary)
+                    inp, out = _summary_token_totals(final_summary)
+                    workflow_input_tokens += inp
+                    workflow_output_tokens += out
+                    for scope in scopes:
+                        scope.record_tokens(inp, out)
+                    if agent_handle is not None:
+                        agent_handle._record_usage(final_summary)
+
+            for scope in reversed(scopes):
+                scope.check_token_budget()
+            assert res is not None
+            return res
+
+        def _agent(
+            prompt: str | None = None,
+            schema: dict[str, Any] | str | None = None,
+            role: str | None = None,
+            type_name: str = "self",
+            workspace: str = "inherit",
+            model: str | None = None,
+        ) -> _AgentHandle:
+            if workspace != "inherit":
+                raise ValueError(
+                    f"Unsupported agent workspace mode {workspace!r}; only 'inherit' is supported."
+                )
+            parsed_schema = _parse_schema(schema)
+            resolved_preset = _resolve_preset(model, default_preset, model_map)
+            effective_role = role or type_name or "worker"
+            effective_operator = role or type_name or "workflow_agent"
+            return _AgentHandle(
+                executor=_execute_agent,
+                prompt=prompt,
+                schema=parsed_schema,
+                role=effective_role,
+                operator=effective_operator,
+                preset=resolved_preset,
+            )
+
+        def _parallel(items: Iterable[Any], fn: Callable[[Any], Any]) -> _LazyAwaitable:
+            item_list = list(items)
+
+            async def _run_parallel() -> list[Any]:
+                parent = _ACTIVE_PROCESS_TRACKER.get() or shared_tracker
+                p_tracker = parent.child()
+                tok = _ACTIVE_PROCESS_TRACKER.set(p_tracker)
+                try:
+                    return await run_concurrent_fail_fast(item_list, fn, tracker=p_tracker)
+                finally:
+                    _ACTIVE_PROCESS_TRACKER.reset(tok)
+                    p_tracker.detach()
+
+            return _LazyAwaitable(_run_parallel)
+
+        def _pipeline(items: Iterable[Any], fn: Callable[[Any], Any]) -> _LazyAwaitable:
+            item_list = list(items)
+
+            async def _run_sequential() -> list[Any]:
+                results: list[Any] = []
+                for item in item_list:
+                    results.append(await _await_any(fn(item)))
+                return results
+
+            return _LazyAwaitable(_run_sequential)
+
+        def _call_tool(name: str, **kwargs: Any) -> _LazyAwaitable:
+            async def _run_tool() -> Any:
+                res = await tool_registry.call(name, kwargs)
+                if res.is_error:
+                    msg = res.error_message or res.output
+                    raise ToolError(tool=name, message=msg, denied=_is_denied_error(msg))
+                return res.output
+
+            return _LazyAwaitable(_run_tool)
+
+        def _tokens_used(target: Any = None) -> dict[str, int]:
+            if target is None:
+                return _format_tokens(workflow_input_tokens, workflow_output_tokens)
+            if isinstance(target, _AgentHandle):
+                return _format_tokens(target.input_tokens, target.output_tokens)
+            if isinstance(target, _BudgetScope):
+                return _format_tokens(target.input_tokens, target.output_tokens)
+            raise TypeError(
+                f"tokens_used() expected None, an agent handle, or a budget scope, got {type(target).__name__}."
+            )
+
+        def _with_budget(
+            target: Any,
+            max_tokens: int | None = None,
+            max_agents: int | None = None,
+            max_seconds: float | None = None,
+            *,
+            timeout: float | None = None,
+        ) -> _LazyAwaitable:
+            if max_seconds is not None and timeout is not None:
+                effective_timeout: float | None = min(max_seconds, timeout)
+            elif max_seconds is not None:
+                effective_timeout = max_seconds
+            else:
+                effective_timeout = timeout
+
+            async def _run_scoped() -> Any:
+                scope = _BudgetScope(
+                    max_tokens=max_tokens,
+                    max_agents=max_agents,
+                    max_seconds=effective_timeout,
+                )
+                token = active_budgets.set((*active_budgets.get(), scope))
+                try:
+                    raw_target = (
+                        _call_budget_target(target, scope)
+                        if not inspect.isawaitable(target) and callable(target)
+                        else target
+                    )
+                    coro = _await_any(raw_target)
+
+                    if effective_timeout is not None:
+                        timeout_cm = asyncio.timeout(effective_timeout)
+                        try:
+                            async with timeout_cm:
+                                value = await coro
+                        except TimeoutError as exc:
+                            if not timeout_cm.expired():
+                                raise
+                            raise BudgetExceeded(
+                                f"Time budget exceeded: max_seconds={effective_timeout}s."
+                            ) from exc
+                    else:
+                        value = await coro
+
+                    scope.check_token_budget()
+                    return value
+                finally:
+                    active_budgets.reset(token)
+
+            return _LazyAwaitable(_run_scoped)
+
+        script_globals: dict[str, Any] = {
+            "__name__": "__workflow__",
+            "__file__": filename,
+            "args": dict(args) if args is not None else {},
+            "WORKSPACES": (resolved_root,),
+            "CONVERSATION_ID": conversation_id,
+            "STEP_INDEX": 0,
+            "phase": _phase,
+            "log": _log,
+            "print": _captured_print,
+            "agent": _agent,
+            "parallel": _parallel,
+            "pipeline": _pipeline,
+            "call_tool": _call_tool,
+            "tokens_used": _tokens_used,
+            "with_budget": _with_budget,
+            "BudgetExceeded": BudgetExceeded,
+            "ToolError": ToolError,
+            "WorkflowError": WorkflowError,
+        }
+
+        summary: dict[str, Any] | None = None
+        try:
+            code = compile(source, filename, "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+            maybe_coro = eval(code, script_globals)
+            if inspect.iscoroutine(maybe_coro):
+                value = await maybe_coro
+            else:
+                value = maybe_coro
+            if value is None and "result" in script_globals:
+                value = script_globals["result"]
+            terminal_status = "ok"
+            summary = summarize_workers(workers)
+            return WorkflowResult(
+                status="ok",
+                value=value,
+                output=output_buf.getvalue(),
+                logs=logs,
+                workers=workers,
+                summary=summary,
+                elapsed_s=time.monotonic() - started,
+                trajectory_path=str(active_writer.path) if active_writer is not None else None,
+            )
+        except (SystemExit, KeyboardInterrupt):
+            terminal_status = "cancelled"
+            terminal_error = "Workflow interrupted."
+            raise
+        except asyncio.CancelledError:
             terminal_status = "cancelled"
             terminal_error = "Workflow cancelled."
             raise
-        terminal_status = "budget_exceeded" if isinstance(exc, BudgetExceeded) else "error"
-        terminal_error = f"{type(exc).__name__}: {exc}"
-        summary = summarize_workers(workers)
-        raise WorkflowExecutionError(
-            terminal_error,
-            logs=logs,
-            output=output_buf.getvalue(),
-            workers=workers,
-            summary=summary,
-            cause=exc,
-        ) from exc
-    finally:
-        elapsed = time.monotonic() - started
-        _emit(
-            {
-                "event": "workflow_end",
-                "conversation_id": conversation_id,
-                "status": terminal_status,
-                "error_message": terminal_error,
-                "phase": current_phase,
-                "workers": len(workers),
-                "elapsed_s": elapsed,
-                "input_tokens": workflow_input_tokens,
-                "output_tokens": workflow_output_tokens,
-                "summary": summarize_workers(workers),
-            }
-        )
-        if owns_writer and active_writer is not None:
-            active_writer.close()
+        except Exception as exc:
+            terminal_status = "budget_exceeded" if isinstance(exc, BudgetExceeded) else "error"
+            terminal_error = f"{type(exc).__name__}: {exc}"
+            summary = summarize_workers(workers)
+            raise WorkflowExecutionError(
+                terminal_error,
+                logs=logs,
+                output=output_buf.getvalue(),
+                workers=workers,
+                summary=summary,
+                cause=exc,
+            ) from exc
+        finally:
+            if summary is None:
+                summary = summarize_workers(workers)
+            elapsed = time.monotonic() - started
+            try:
+                _emit(
+                    {
+                        "event": "workflow_end",
+                        "conversation_id": conversation_id,
+                        "status": terminal_status,
+                        "error_message": terminal_error,
+                        "phase": current_phase,
+                        "workers": len(workers),
+                        "elapsed_s": elapsed,
+                        "input_tokens": workflow_input_tokens,
+                        "output_tokens": workflow_output_tokens,
+                        "summary": summary,
+                    }
+                )
+            except Exception:
+                pass

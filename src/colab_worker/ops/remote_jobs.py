@@ -7,240 +7,100 @@ Strictly Layer 1 (pure stdlib; zero imports from ``core/``, ``mechanisms/``,
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import inspect
 import json
 import os
 import posixpath
+import re
+import shlex
 import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
+
+from colab_worker.ops.remote_entry import (
+    _is_link_or_reparse,
+    _is_within_root,
+    extract_archive_safely,
+    validate_job_id,
+)
 
 DEFAULT_TOKEN_REFRESH_INTERVAL_S = 2400.0  # [VERIFIED] vs 60m proxy expiry
 DEFAULT_FORCE_EXCLUDES: frozenset[str] = frozenset(
     {".git", ".venv", ".scratch", "node_modules", "__pycache__", ".pytest_cache"}
 )
 
-REMOTE_ENTRY_SCRIPT = '''"""Pure stdlib remote job entrypoint executed inside remote_job_dir."""
-from __future__ import annotations
+RemoteLiveness = Literal["ALIVE", "DEAD", "UNKNOWN"]
 
-import json
-import os
-import shutil
-import signal
-import subprocess
-import sys
-import tarfile
-from pathlib import Path
-
-_CHILD: subprocess.Popen[bytes] | None = None
-
-
-def _is_within(target: str, root: str) -> bool:
-    try:
-        return os.path.commonpath([root, target]) == root
-    except ValueError:
-        return False
+__all__ = [
+    "DEFAULT_FORCE_EXCLUDES",
+    "DEFAULT_TOKEN_REFRESH_INTERVAL_S",
+    "CallbackRemoteTransport",
+    "RemoteJobRunner",
+    "RemoteLiveness",
+    "RemoteTransport",
+    "extract_archive_safely",
+    "pack_workspace_snapshot",
+]
 
 
-def _extract_safe(archive_path: Path, dest_dir: Path) -> None:
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_real = os.path.realpath(str(dest_dir))
-    with tarfile.open(archive_path, "r:gz") as tf:
-        for member in tf.getmembers():
-            if member.issym() or member.islnk() or member.isdev():
-                raise ValueError(f"Unsafe archive entry type: {member.name}")
-            name = member.name.replace("\\\\", "/")
-            if name.startswith("/") or ".." in name.split("/"):
-                raise ValueError(f"Unsafe archive path: {member.name}")
-            out_real = os.path.realpath(os.path.join(dest_real, name))
-            if not _is_within(out_real, dest_real):
-                raise ValueError(f"Archive path escapes destination: {member.name}")
-            if member.isdir():
-                os.makedirs(out_real, exist_ok=True)
-            elif member.isfile():
-                os.makedirs(os.path.dirname(out_real), exist_ok=True)
-                src = tf.extractfile(member)
-                if src is None:
-                    continue
-                with src, open(out_real, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-
-
-def _kill_child(signum: int, _frame: object) -> None:
-    if _CHILD is not None and _CHILD.poll() is None:
-        if os.name == "nt":
-            _CHILD.terminate()
-        else:
-            try:
-                os.killpg(_CHILD.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-    raise SystemExit(128 + signum)
-
-
-def _run_git(ws: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(ws),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-
-
-def _init_baseline(ws: Path, job_dir: Path) -> str:
-    base_file = job_dir / "base_commit.txt"
-    if not (ws / ".git").exists():
-        snap = job_dir / "snapshot.tar.gz"
-        if snap.is_file():
-            _extract_safe(snap, ws)
-        _run_git(ws, ["init", "-q"])
-        _run_git(ws, ["add", "-A"])
-        commit = subprocess.run(
-            [
-                "git",
-                "-c",
-                "user.name=colab-worker",
-                "-c",
-                "user.email=colab-worker@local",
-                "commit",
-                "--no-gpg-sign",
-                "--allow-empty",
-                "-q",
-                "-m",
-                "snapshot baseline",
-            ],
-            cwd=str(ws),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if commit.returncode != 0:
-            raise RuntimeError(f"git baseline commit failed: {commit.stderr.strip()}")
-    rev = _run_git(ws, ["rev-parse", "HEAD"])
-    sha = rev.stdout.strip()
-    if not base_file.is_file() and sha:
-        base_file.write_text(sha + "\\n", encoding="utf-8", newline="\\n")
-    return base_file.read_text(encoding="utf-8").strip() if base_file.is_file() else sha
-
-
-def _export_patch(ws: Path, job_dir: Path, base_commit: str) -> None:
-    if not (ws / ".git").exists() or not base_commit:
-        return
-    head_sha = _run_git(ws, ["rev-parse", "HEAD"]).stdout.strip()
-    porcelain = _run_git(ws, ["status", "--porcelain"]).stdout
-    clean = (head_sha == base_commit) and (porcelain.strip() == "")
-    if clean:
-        return
-    untracked_raw = _run_git(ws, ["ls-files", "--others", "--exclude-standard", "-z"]).stdout
-    untracked = [p for p in untracked_raw.split("\\0") if p]
-    if untracked:
-        _run_git(ws, ["add", "-N", "--", *untracked])
-    try:
-        diff_proc = subprocess.run(
-            ["git", "diff", "--binary", base_commit],
-            cwd=str(ws),
-            capture_output=True,
-            check=False,
-        )
-        names_proc = _run_git(ws, ["diff", "--name-only", base_commit])
-        changed = [line.strip() for line in names_proc.stdout.splitlines() if line.strip()]
-    finally:
-        if untracked:
-            _run_git(ws, ["reset", "-q", "--", *untracked])
-
-    artifacts_dir = job_dir / "artifacts"
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
-    patch_file = artifacts_dir / "remote.patch"
-    patch_file.write_bytes(diff_proc.stdout or b"")
-
-    res_path = job_dir / "result.json"
-    if res_path.is_file():
-        data = json.loads(res_path.read_text(encoding="utf-8"))
-    else:
-        data = {}
-    data["patch_path"] = "artifacts/remote.patch"
-    data["changed_files"] = changed
-    data["base_commit"] = base_commit
-    tmp = job_dir / "result.json.tmp"
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8", newline="\\n")
-    os.replace(tmp, res_path)
-
-
-def _pack_pull_archive(job_dir: Path) -> None:
-    pull_path = job_dir / "artifacts_pull.tar.gz"
-    skip = {"workspace", "artifacts_pull.tar.gz", "snapshot.tar.gz", "remote_entry.py"}
-    with tarfile.open(pull_path, "w:gz") as tf:
-        for entry in sorted(job_dir.iterdir()):
-            if entry.name in skip:
-                continue
-            tf.add(entry, arcname=entry.name)
-
-
-def main() -> int:
-    global _CHILD
-    if os.name != "nt":
-        try:
-            os.setsid()
-        except OSError:
-            try:
-                os.setpgrp()
-            except OSError:
-                pass
-    signal.signal(signal.SIGTERM, _kill_child)
-
-    job_dir = Path(__file__).resolve().parent
-    (job_dir / "job.pid").write_text(f"{os.getpid()}\\n", encoding="utf-8", newline="\\n")
-
-    spec_path = job_dir / "job_spec.json"
-    spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    ws = job_dir / "workspace"
-    ws.mkdir(parents=True, exist_ok=True)
-    base_commit = _init_baseline(ws, job_dir)
-    spec["base_commit"] = base_commit
-    spec["target_root"] = str(ws)
-    spec_path.write_text(json.dumps(spec, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8", newline="\\n")
-
-    run_root = job_dir.parent
-    cmd = [sys.executable, "-m", "colab_worker", "_remote-exec", "--spec", str(spec_path), "--run-root", str(run_root)]
-    popen_kwargs: dict[str, object] = {"cwd": str(ws)}
-    if os.name != "nt":
-        popen_kwargs["start_new_session"] = True
-    _CHILD = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
-    rc = _CHILD.wait()
-
-    if spec.get("permission_mode") == "coding":
-        _export_patch(ws, job_dir, base_commit)
-    _pack_pull_archive(job_dir)
-    return rc
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-'''
-
-
-def _is_within_root(target_real: str, root_real: str) -> bool:
-    try:
-        target_cmp = os.path.normcase(target_real)
-        root_cmp = os.path.normcase(root_real)
-        return os.path.commonpath([root_cmp, target_cmp]) == root_cmp
-    except ValueError:
-        return False
+def _parse_present_missing(rc: int, out: str) -> Literal["PRESENT", "MISSING", "UNKNOWN"]:
+    if rc != 0:
+        return "UNKNOWN"
+    tokens = set(out.split())
+    has_present = "PRESENT" in tokens
+    has_missing = "MISSING" in tokens
+    if has_present and not has_missing:
+        return "PRESENT"
+    if has_missing and not has_present:
+        return "MISSING"
+    return "UNKNOWN"
 
 
 def _has_excluded_segment(rel_posix: str, excludes: frozenset[str]) -> bool:
-    parts = rel_posix.split("/")
-    return any(part in excludes for part in parts[:-1] if part) or (
-        len(parts) >= 1 and parts[-1] in excludes
+    norm = rel_posix.removeprefix("./").strip("/").lower()
+    if not norm:
+        return False
+    parts = norm.split("/")
+    for ex in excludes:
+        ex_norm = (
+            ex.replace("\\", "/").removeprefix("./").strip("/")
+            if os.sep != "/"
+            else ex.removeprefix("./").strip("/")
+        ).lower()
+        if not ex_norm:
+            continue
+        if "/" in ex_norm:
+            if norm == ex_norm or norm.startswith(ex_norm + "/"):
+                return True
+        elif ex_norm in parts:
+            return True
+    return False
+
+
+def _has_reparse_ancestor(root_real: str, rel_posix: str) -> bool:
+    cur = root_real
+    for seg in rel_posix.split("/")[:-1]:
+        cur = os.path.join(cur, seg)
+        if _is_link_or_reparse(cur):
+            return True
+    return False
+
+
+def _is_forced_secret(rel_posix: str) -> bool:
+    name = rel_posix.rsplit("/", 1)[-1].lower()
+    return (
+        name == ".env"
+        or name.startswith(".env.")
+        or name.endswith(".pem")
+        or name.endswith(".key")
     )
 
 
@@ -254,7 +114,8 @@ def pack_workspace_snapshot(
     """Pack a ``.gitignore``-aware snapshot archive with strict symlink containment.
 
     Force-excludes ``.git``, ``.venv``, ``.scratch``, ``node_modules``, ``__pycache__``,
-    and ``.pytest_cache``. ``max_snapshot_bytes=None`` imposes no default hard cap.
+    and ``.pytest_cache`` plus secret files (``.env``, ``.env.*``, ``*.pem``, ``*.key``).
+    ``max_snapshot_bytes=None`` imposes no default hard cap.
     """
     root_real = os.path.realpath(str(target_root))
     if not os.path.isdir(root_real):
@@ -263,34 +124,73 @@ def pack_workspace_snapshot(
     excludes = DEFAULT_FORCE_EXCLUDES | frozenset(extra_excludes)
     candidates: list[str] = []
 
-    if os.path.exists(os.path.join(root_real, ".git")) and shutil.which("git"):
-        proc = subprocess.run(
-            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    has_dot_git = os.path.exists(os.path.join(root_real, ".git"))
+    git_bin = shutil.which("git")
+    in_git_repo = has_dot_git
+    if has_dot_git and not git_bin:
+        raise RuntimeError("git binary is required to snapshot a git repository.")
+    if git_bin and not in_git_repo:
+        top_proc = subprocess.run(
+            [git_bin, "rev-parse", "--show-toplevel"],
             cwd=root_real,
             capture_output=True,
             check=False,
         )
-        if proc.returncode == 0:
-            raw = proc.stdout.decode("utf-8", errors="surrogateescape")
-            candidates = [entry.replace("\\", "/") for entry in raw.split("\0") if entry]
+        if top_proc.returncode == 0 and top_proc.stdout.strip():
+            in_git_repo = True
 
-    if not candidates:
+    if in_git_repo:
+        assert git_bin is not None
+        proc = subprocess.run(
+            [git_bin, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=root_real,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git ls-files failed while packing snapshot: {err}")
+        raw = proc.stdout.decode("utf-8", errors="surrogateescape")
+        candidates = [
+            (entry.replace("\\", "/") if os.sep != "/" else entry)
+            for entry in raw.split("\0")
+            if entry
+        ]
+    else:
         for dirpath, dirnames, filenames in os.walk(root_real, followlinks=False):
-            dirnames[:] = sorted(d for d in dirnames if d not in excludes)
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if not _is_link_or_reparse(os.path.join(dirpath, d))
+                and not _has_excluded_segment(
+                    os.path.relpath(os.path.join(dirpath, d), root_real).replace(os.sep, "/"),
+                    excludes,
+                )
+            )
             for fname in sorted(filenames):
                 full = os.path.join(dirpath, fname)
                 rel = os.path.relpath(full, root_real).replace(os.sep, "/")
                 candidates.append(rel)
 
-    seen_rel: set[str] = set()
+    allowed_candidates: list[str] = []
+    candidate_set: set[str] = set()
+    for raw_rel in candidates:
+        rel_posix = raw_rel.removeprefix("./")
+        if not rel_posix:
+            continue
+        if _has_excluded_segment(rel_posix, excludes) or _is_forced_secret(rel_posix):
+            continue
+        key = os.path.normcase(rel_posix)
+        if key in candidate_set:
+            continue
+        candidate_set.add(key)
+        allowed_candidates.append(rel_posix)
+
     entries: list[tuple[str, str, int]] = []
     total_bytes = 0
 
-    for raw_rel in candidates:
-        rel_posix = raw_rel.strip().lstrip("./") if raw_rel.startswith("./") else raw_rel.strip()
-        if not rel_posix or rel_posix in seen_rel:
-            continue
-        if _has_excluded_segment(rel_posix, excludes):
+    for rel_posix in allowed_candidates:
+        if _has_reparse_ancestor(root_real, rel_posix):
             continue
         full_path = os.path.join(root_real, rel_posix.replace("/", os.sep))
         if not os.path.lexists(full_path):
@@ -301,6 +201,13 @@ def pack_workspace_snapshot(
             continue
         if not os.path.isfile(real_path):
             continue
+        # O(1) symlink containment & force-exclude re-check against resolved target.
+        real_rel = os.path.relpath(real_path, root_real).replace(os.sep, "/")
+        if _is_link_or_reparse(full_path) or os.path.normcase(real_rel) != os.path.normcase(rel_posix):
+            if _has_excluded_segment(real_rel, excludes) or _is_forced_secret(real_rel):
+                continue
+            if os.path.normcase(real_rel) not in candidate_set:
+                continue
         size = os.path.getsize(real_path)
         total_bytes += size
         if max_snapshot_bytes is not None and total_bytes > max_snapshot_bytes:
@@ -308,7 +215,6 @@ def pack_workspace_snapshot(
                 f"Workspace snapshot exceeded max_snapshot_bytes={max_snapshot_bytes} "
                 f"(reached {total_bytes} bytes at {rel_posix!r})."
             )
-        seen_rel.add(rel_posix)
         entries.append((real_path, rel_posix, size))
 
     out_path = Path(dest_archive)
@@ -323,49 +229,6 @@ def pack_workspace_snapshot(
         "total_bytes": total_bytes,
         "compressed_bytes": out_path.stat().st_size,
     }
-
-
-def extract_archive_safely(archive_path: str | Path, dest_dir: str | Path) -> list[str]:
-    """Extract a ``.tar.gz`` archive refusing path traversal, symlinks, hardlinks, and devices."""
-    dest_path = Path(dest_dir)
-    dest_path.mkdir(parents=True, exist_ok=True)
-    dest_real = os.path.realpath(str(dest_path))
-    extracted: list[str] = []
-
-    with tarfile.open(archive_path, "r:gz") as tf:
-        members = tf.getmembers()
-        # Validate every member before writing any file.
-        validated: list[tuple[tarfile.TarInfo, str, str]] = []
-        for member in members:
-            if member.issym() or member.islnk() or member.isdev():
-                raise ValueError(f"Unsafe archive entry type: {member.name!r}")
-            raw_name = member.name.replace("\\", "/")
-            if raw_name.startswith("/") or (len(raw_name) >= 2 and raw_name[1] == ":"):
-                raise ValueError(f"Absolute archive entry rejected: {member.name!r}")
-            parts = [p for p in raw_name.split("/") if p]
-            if ".." in parts:
-                raise ValueError(f"Path traversal archive entry rejected: {member.name!r}")
-            norm_rel = posixpath.normpath(raw_name)
-            if norm_rel in ("", "."):
-                continue
-            target_real = os.path.realpath(os.path.join(dest_real, norm_rel.replace("/", os.sep)))
-            if not _is_within_root(target_real, dest_real):
-                raise ValueError(f"Archive entry escapes destination root: {member.name!r}")
-            validated.append((member, norm_rel, target_real))
-
-        for member, norm_rel, target_real in validated:
-            if member.isdir():
-                os.makedirs(target_real, exist_ok=True)
-            elif member.isfile():
-                os.makedirs(os.path.dirname(target_real), exist_ok=True)
-                src = tf.extractfile(member)
-                if src is None:
-                    continue
-                with src, open(target_real, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-                extracted.append(norm_rel)
-
-    return extracted
 
 
 class RemoteTransport(Protocol):
@@ -419,32 +282,92 @@ class RemoteJobRunner:
         clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self.transport = transport
-        self.remote_run_root = remote_run_root.rstrip("/")
+        self.remote_run_root = remote_run_root.rstrip("/") or "/"
         self.token_refresh_interval_s = token_refresh_interval_s
         self._refresh_token_fn = refresh_token_fn
         self.max_snapshot_bytes = max_snapshot_bytes
         self._clock_fn = clock_fn or time.monotonic
         self._last_refresh_at: float = self._clock_fn()
+        self._refresh_lock = threading.Lock()
+        self._refresh_inflight: concurrent.futures.Future[bool] | None = None
 
     def remote_job_dir(self, job_id: str) -> str:
-        return posixpath.join(self.remote_run_root, job_id)
+        return posixpath.join(self.remote_run_root, validate_job_id(job_id))
 
     async def maybe_refresh_token(self) -> bool:
         if self._refresh_token_fn is None:
             return False
-        now = self._clock_fn()
-        if (now - self._last_refresh_at) < self.token_refresh_interval_s:
+        existing: concurrent.futures.Future[bool] | None = None
+        fut: concurrent.futures.Future[bool] | None = None
+        with self._refresh_lock:
+            now = self._clock_fn()
+            if (now - self._last_refresh_at) < self.token_refresh_interval_s:
+                return False
+            if self._refresh_inflight is not None:
+                existing = self._refresh_inflight
+            else:
+                fut = concurrent.futures.Future()
+                fut.set_running_or_notify_cancel()
+                self._refresh_inflight = fut
+        if existing is not None:
+            await asyncio.wrap_future(existing)
             return False
-        await _maybe_await(self._refresh_token_fn())
-        self._last_refresh_at = now
-        return True
+        assert fut is not None
+        ok = False
+        try:
+            await _maybe_await(self._refresh_token_fn())
+            with self._refresh_lock:
+                self._last_refresh_at = self._clock_fn()
+                if self._refresh_inflight is fut:
+                    self._refresh_inflight = None
+            ok = True
+            fut.set_result(True)
+            return True
+        finally:
+            if not fut.done():
+                with self._refresh_lock:
+                    if self._refresh_inflight is fut:
+                        self._refresh_inflight = None
+                fut.set_result(ok)
+
+    async def _remote_path_state(
+        self, remote_path: str, test_flag: str = "-e"
+    ) -> Literal["PRESENT", "MISSING", "UNKNOWN"]:
+        """Tri-state zero-``exit`` remote path probe (``PRESENT`` / ``MISSING`` / ``UNKNOWN``)."""
+        try:
+            await self.maybe_refresh_token()
+            q_path = shlex.quote(remote_path)
+            rc, out, _ = await _maybe_await(
+                self.transport.exec_remote(
+                    f"if test {test_flag} {q_path}; then echo PRESENT; else echo MISSING; fi"
+                )
+            )
+        except Exception:
+            return "UNKNOWN"
+        return _parse_present_missing(rc, out)
 
     async def remote_dir_exists(self, job_id: str) -> bool:
-        jdir = self.remote_job_dir(job_id)
-        rc, out, _ = await _maybe_await(
-            self.transport.exec_remote(f"test -d {jdir}/workspace/.git && echo EXISTS || echo MISSING")
+        q_git = shlex.quote(f"{self.remote_job_dir(job_id)}/workspace/.git")
+        try:
+            await self.maybe_refresh_token()
+            rc, out, _ = await _maybe_await(
+                self.transport.exec_remote(
+                    f"if git --git-dir={q_git} rev-parse --verify --quiet HEAD >/dev/null 2>&1; "
+                    "then echo PRESENT; else echo MISSING; fi"
+                )
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"Unable to determine remote workspace state for job {job_id!r}."
+            ) from exc
+        state = _parse_present_missing(rc, out)
+        if state == "PRESENT":
+            return True
+        if state == "MISSING":
+            return False
+        raise RuntimeError(
+            f"Unable to determine remote workspace state for job {job_id!r}."
         )
-        return rc == 0 and "EXISTS" in out
 
     async def launch_job(
         self,
@@ -455,51 +378,100 @@ class RemoteJobRunner:
         messages_path: str | Path | None = None,
         upload_snapshot: bool = True,
     ) -> str:
-        """Upload pure data files + ``remote_entry.py`` and launch detached via quote-free ``nohup``."""
+        """Upload pure data files + ``remote_entry.py`` and launch via ``--detach`` ``READY`` protocol."""
         await self.maybe_refresh_token()
         jdir = self.remote_job_dir(job_id)
-        rc, _, err = await _maybe_await(self.transport.exec_remote(f"mkdir -p {jdir}"))
-        if rc != 0:
-            raise RuntimeError(f"Failed to create remote job dir {jdir}: {err}")
+        q_jdir = shlex.quote(jdir)
+        q_entry = shlex.quote(f"{jdir}/remote_entry.py")
+        q_pid = shlex.quote(f"{jdir}/job.pid")
+        q_key = shlex.quote(f"{jdir}/.api_key")
+        q_res = shlex.quote(f"{jdir}/result.json")
+        q_pull = shlex.quote(f"{jdir}/artifacts_pull.tar.gz")
 
+        if upload_snapshot and target_root is None:
+            raise ValueError("target_root is required when upload_snapshot=True.")
+
+        spec_copy = dict(job_spec)
+        raw_api_key = spec_copy.pop("api_key", None)
+        api_key = str(raw_api_key).strip() if raw_api_key is not None else ""
+
+        entry_source = Path(__file__).with_name("remote_entry.py")
         with tempfile.TemporaryDirectory(prefix="cw_remote_") as tmp:
             tmp_dir = Path(tmp)
             spec_file = tmp_dir / "job_spec.json"
             spec_file.write_text(
-                json.dumps(job_spec, ensure_ascii=False, indent=2) + "\n",
+                json.dumps(spec_copy, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
                 newline="\n",
             )
-            entry_file = tmp_dir / "remote_entry.py"
-            entry_file.write_text(REMOTE_ENTRY_SCRIPT, encoding="utf-8", newline="\n")
 
-            await _maybe_await(self.transport.upload_file(spec_file, f"{jdir}/job_spec.json"))
-            await _maybe_await(self.transport.upload_file(entry_file, f"{jdir}/remote_entry.py"))
-
-            if messages_path is not None and Path(messages_path).is_file():
-                await _maybe_await(
-                    self.transport.upload_file(Path(messages_path), f"{jdir}/messages.json")
-                )
-
+            snap_file: Path | None = None
             if upload_snapshot:
-                if target_root is None:
-                    raise ValueError("target_root is required when upload_snapshot=True.")
+                assert target_root is not None
                 snap_file = tmp_dir / "snapshot.tar.gz"
                 pack_workspace_snapshot(
                     target_root,
                     snap_file,
                     max_snapshot_bytes=self.max_snapshot_bytes,
                 )
-                await _maybe_await(
-                    self.transport.upload_file(snap_file, f"{jdir}/snapshot.tar.gz")
-                )
 
-        launch_cmd = (
-            f"nohup python3 {jdir}/remote_entry.py > {jdir}/entry.log 2>&1 < /dev/null &"
-        )
-        rc, _, err = await _maybe_await(self.transport.exec_remote(launch_cmd))
-        if rc != 0:
-            raise RuntimeError(f"Failed to launch remote job {job_id}: {err}")
+            key_file: Path | None = None
+            if api_key:
+                key_file = tmp_dir / ".api_key"
+                key_file.write_text(api_key + "\n", encoding="utf-8", newline="\n")
+                if os.name != "nt":
+                    try:
+                        os.chmod(key_file, 0o600)
+                    except OSError:
+                        pass
+
+            # Pack-before-mutate: touch remote directory only after local snapshot & files succeed.
+            setup_cmd = f"mkdir -p -m 700 {q_jdir} && chmod 700 {q_jdir}"
+            if not api_key:
+                setup_cmd = f"{setup_cmd} && rm -f {q_key}"
+            rc, _, err = await _maybe_await(self.transport.exec_remote(setup_cmd))
+            if rc != 0:
+                raise RuntimeError(f"Failed to create remote job dir {jdir}: {err}")
+
+            key_uploaded = False
+            launch_started = False
+            try:
+                await _maybe_await(self.transport.upload_file(spec_file, f"{jdir}/job_spec.json"))
+                await _maybe_await(self.transport.upload_file(entry_source, f"{jdir}/remote_entry.py"))
+
+                if messages_path is not None and Path(messages_path).is_file():
+                    await _maybe_await(
+                        self.transport.upload_file(Path(messages_path), f"{jdir}/messages.json")
+                    )
+
+                if snap_file is not None:
+                    await _maybe_await(
+                        self.transport.upload_file(snap_file, f"{jdir}/snapshot.tar.gz")
+                    )
+
+                # Upload .api_key strictly LAST to minimize credential exposure on partial failure.
+                if key_file is not None:
+                    key_uploaded = True
+                    await _maybe_await(self.transport.upload_file(key_file, f"{jdir}/.api_key"))
+
+                # Fuse stale artifact cleanup and child-owned detached launch into one RPC.
+                launch_cmd = f"rm -f {q_res} {q_pull} {q_pid} && python3 {q_entry} --detach"
+                launch_started = True
+                rc, _, err = await _maybe_await(self.transport.exec_remote(launch_cmd))
+                if rc != 0:
+                    raise RuntimeError(f"Failed to launch remote job {job_id}: {err}")
+            except BaseException:
+                if launch_started:
+                    try:
+                        await asyncio.wait_for(self.cancel_job(job_id), timeout=5.0)
+                    except Exception:
+                        pass
+                elif key_uploaded:
+                    try:
+                        await _maybe_await(self.transport.exec_remote(f"rm -f {q_key}"))
+                    except Exception:
+                        pass
+                raise
         return jdir
 
     async def prepare_resume(
@@ -521,6 +493,12 @@ class RemoteJobRunner:
         messages_file = local_dir / "messages.json"
         if not messages_file.is_file():
             raise FileNotFoundError(f"Cannot resume remote job {job_id}: missing {messages_file}.")
+
+        rstate = await self.liveness(job_id)
+        if rstate != "DEAD":
+            raise RuntimeError(
+                f"Cannot resume remote job {job_id}: remote liveness is {rstate!r} (expected 'DEAD')."
+            )
 
         alive = await self.remote_dir_exists(job_id)
         if alive:
@@ -547,15 +525,43 @@ class RemoteJobRunner:
             upload_snapshot=True,
         )
 
-    async def is_running(self, job_id: str) -> bool:
-        await self.maybe_refresh_token()
-        jdir = self.remote_job_dir(job_id)
-        rc, out, _ = await _maybe_await(
-            self.transport.exec_remote(
-                f"test -f {jdir}/job.pid && kill -0 $(cat {jdir}/job.pid) 2>/dev/null && echo ALIVE || echo DEAD"
+    async def liveness(self, job_id: str) -> RemoteLiveness:
+        """Return tri-state remote job liveness (``ALIVE`` / ``DEAD`` / ``UNKNOWN``)."""
+        try:
+            await self.maybe_refresh_token()
+            jdir = self.remote_job_dir(job_id)
+            q_pid = shlex.quote(f"{jdir}/job.pid")
+            probe_cmd = (
+                f'if [ ! -f {q_pid} ]; then echo DEAD; else '
+                f'pid=$(tr -d \'\\r\' < {q_pid} 2>/dev/null); '
+                'pid=${pid#"${pid%%[![:space:]]*}"}; '
+                'pid=${pid%"${pid##*[![:space:]]}"}; '
+                'case "$pid" in '
+                "''|*[!0-9]*|0*|1) echo UNKNOWN ;; "
+                '*) if kill -0 "$pid" 2>/dev/null; then '
+                'if [ -r "/proc/$pid/stat" ]; then '
+                'stat_line=$(cat "/proc/$pid/stat" 2>/dev/null); '
+                'case "$stat_line" in '
+                "*') '*) rest=${stat_line##*) }; state=${rest%% *}; "
+                'if [ "$state" = "Z" ] || [ "$state" = "X" ]; then echo DEAD; else echo ALIVE; fi ;; '
+                '*) if kill -0 "$pid" 2>/dev/null; then echo ALIVE; else echo DEAD; fi ;; '
+                'esac; '
+                'else echo ALIVE; fi; '
+                'else echo DEAD; fi ;; '
+                'esac; fi'
             )
-        )
-        return rc == 0 and "ALIVE" in out
+            rc, out, _ = await _maybe_await(self.transport.exec_remote(probe_cmd))
+        except Exception:
+            return "UNKNOWN"
+        if rc != 0:
+            return "UNKNOWN"
+        tokens = set(out.split())
+        matched = tokens & {"ALIVE", "DEAD", "UNKNOWN"}
+        if matched == {"ALIVE"}:
+            return "ALIVE"
+        if matched == {"DEAD"}:
+            return "DEAD"
+        return "UNKNOWN"
 
     async def pull_artifacts(self, job_id: str, local_job_dir: str | Path) -> list[str]:
         """Download and tar-slip-safely extract ``artifacts_pull.tar.gz`` into ``local_job_dir``."""
@@ -574,17 +580,25 @@ class RemoteJobRunner:
         """Cancel strictly via PID file process-group ``SIGTERM`` (never ``pkill -f``)."""
         await self.maybe_refresh_token()
         jdir = self.remote_job_dir(job_id)
-        rc, out, _ = await _maybe_await(self.transport.exec_remote(f"cat {jdir}/job.pid"))
+        q_pid = shlex.quote(f"{jdir}/job.pid")
+        q_key = shlex.quote(f"{jdir}/.api_key")
+        try:
+            await _maybe_await(self.transport.exec_remote(f"rm -f {q_key}"))
+        except Exception:
+            pass
+        rc, out, _ = await _maybe_await(self.transport.exec_remote(f"cat {q_pid}"))
         if rc != 0:
             return False
         raw_pid = out.strip()
-        if not raw_pid.isdigit():
+        if not re.fullmatch(r"[1-9][0-9]*", raw_pid):
             return False
         pid = int(raw_pid)
         if pid <= 1:
             return False
         krc, _, _ = await _maybe_await(
-            self.transport.exec_remote(f"kill -TERM -{pid} 2>/dev/null || kill -TERM {pid}")
+            self.transport.exec_remote(
+                f"kill -TERM -{pid} 2>/dev/null || kill -TERM {pid} 2>/dev/null"
+            )
         )
         return krc == 0
 
@@ -597,7 +611,10 @@ class RemoteJobRunner:
         timeout_s: float = 3600.0,
     ) -> list[str]:
         deadline = self._clock_fn() + timeout_s
-        while await self.is_running(job_id):
+        while True:
+            state = await self.liveness(job_id)
+            if state == "DEAD":
+                break
             if self._clock_fn() >= deadline:
                 raise TimeoutError(f"Remote job {job_id} exceeded wait timeout {timeout_s}s.")
             await asyncio.sleep(poll_interval_s)

@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import dataclasses
 import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Sequence, TypeVar
 
-from colab_worker.core.client import ClientConfig, ProfileRegistry, parse_env_file
+from colab_worker.core.client import (
+    ClientConfig,
+    ProfileRegistry,
+    _resolve_bundled_dir,
+    parse_env_file,
+)
+from colab_worker.core.tools.builtins import _resolve_windows_bash
 from colab_worker.core.worker import (
     ConcurrencyPolicy,
     RuntimeHooks,
@@ -23,21 +29,15 @@ from colab_worker.core.worker import (
     get_concurrency_controller,
 )
 from colab_worker.mechanisms.dispatch import dispatch_one
-from colab_worker.mechanisms.jobs import JobRuntime
+from colab_worker.mechanisms.jobs import JobRuntime, _json_default, _parse_bool_env
 from colab_worker.mechanisms.workflow import run_workflow
 
-_DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[3]
-_DEFAULT_CACHE_REPO = "titicheck/colab-worker"
-_DEFAULT_CACHE_TAG = "compile-caches"
-_DEFAULT_CACHE_DIR = "/root/.triton/cache"
-_DEFAULT_FLASHINFER_CACHE_DIR = "/root/.cache/flashinfer"
-_DEFAULT_TORCHINDUCTOR_CACHE_DIR = "/tmp/torchinductor_root"
+_T = TypeVar("_T")
 
 __all__ = [
     "build_parser",
     "compute_compile_cache_key",
     "main",
-    "parse_env_file",
 ]
 
 
@@ -87,7 +87,7 @@ def compute_compile_cache_key(
     engram_config: str = "",
     hf_overrides: str = "",
 ) -> str:
-    """Compute the deterministic 7-dim Compile Cache Key matching ``server/cache_sync.sh``."""
+    """Compute the deterministic, host-independent 7-dim Compile Cache Key matching ``server/cache_sync.sh``."""
     # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §9.5
     engine_opts = {
         "engram_config": _canonical_json_or_str(engram_config),
@@ -109,41 +109,37 @@ def compute_compile_cache_key(
     )
 
 
-def _json_default(obj: Any) -> Any:
-    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        return dataclasses.asdict(obj)
-    if isinstance(obj, Path):
-        return str(obj)
-    return str(obj)
+_CACHE_DIM_ATTRS: tuple[tuple[str, str], ...] = (
+    ("SM_ARCH", "sm_arch"),
+    ("MODEL_ID", "model_id"),
+    ("MODEL_REV", "model_rev"),
+    ("VLLM_VERSION", "vllm_version"),
+    ("TORCH_VERSION", "torch_version"),
+    ("CUDA_VERSION", "cuda_version"),
+    ("PYTHON_VERSION", "python_version"),
+    ("KV_CACHE_DTYPE", "kv_cache_dtype"),
+    ("INDEXER_KV_DTYPE", "indexer_kv_dtype"),
+    ("MAX_NUM_SEQS", "max_num_seqs"),
+    ("MAX_NUM_BATCHED_TOKENS", "max_num_batched_tokens"),
+    ("MAX_MODEL_LEN", "max_model_len"),
+    ("LANGUAGE_MODEL_ONLY", "language_model_only"),
+    ("SPEC_CONFIG", "spec_config"),
+    ("ENGRAM_CONFIG", "engram_config"),
+    ("HF_OVERRIDES", "hf_overrides"),
+)
 
 
 def _resolve_cache_env(args: argparse.Namespace) -> dict[str, str]:
     merged: dict[str, str] = {}
-    if args.profile_env:
-        merged.update(parse_env_file(args.profile_env))
+    profile_env = args.profile_env or os.environ.get("PROFILE_ENV", "").strip() or None
+    if profile_env:
+        merged.update(parse_env_file(profile_env))
 
-    override_map = {
-        "SM_ARCH": args.sm_arch,
-        "MODEL_ID": args.model_id,
-        "MODEL_REV": args.model_rev,
-        "VLLM_VERSION": args.vllm_version,
-        "TORCH_VERSION": args.torch_version,
-        "CUDA_VERSION": args.cuda_version,
-        "PYTHON_VERSION": args.python_version,
-        "KV_CACHE_DTYPE": args.kv_cache_dtype,
-        "INDEXER_KV_DTYPE": args.indexer_kv_dtype,
-        "MAX_NUM_SEQS": args.max_num_seqs,
-        "MAX_NUM_BATCHED_TOKENS": args.max_num_batched_tokens,
-        "MAX_MODEL_LEN": args.max_model_len,
-        "LANGUAGE_MODEL_ONLY": args.language_model_only,
-        "SPEC_CONFIG": args.spec_config,
-        "ENGRAM_CONFIG": args.engram_config,
-        "HF_OVERRIDES": args.hf_overrides,
-    }
-    for env_name, cli_val in override_map.items():
+    for env_name, attr_name in _CACHE_DIM_ATTRS:
+        cli_val = getattr(args, attr_name)
         if cli_val is not None:
             merged[env_name] = str(cli_val)
-        elif env_name in os.environ and os.environ[env_name] != "":
+        elif env_name in os.environ:
             merged[env_name] = os.environ[env_name]
     return merged
 
@@ -166,16 +162,6 @@ def _read_text_arg(inline: str | None, file_path: str | None, label: str) -> str
         return Path(file_path).read_text(encoding="utf-8")
     assert inline is not None
     return inline
-
-
-def _load_optional_json(raw: str | None, file_path: str | None, label: str) -> Any | None:
-    if raw is not None and file_path is not None:
-        raise ValueError(f"Specify at most one of --{label} or --{label}-file.")
-    if file_path is not None:
-        return json.loads(Path(file_path).read_text(encoding="utf-8"))
-    if raw is not None:
-        return json.loads(raw)
-    return None
 
 
 def _resolve_allowed_roots(target_root: str, extra_roots: Sequence[str] | None) -> list[str] | None:
@@ -202,23 +188,42 @@ def _resolve_profile_controller(
     return get_concurrency_controller(base_url, policy=policy, api_key=api_key)
 
 
-def _resolve_compress_flag(raw_flag: bool | None) -> bool | None:
-    if raw_flag is not None:
-        return bool(raw_flag)
-    return None
-
-
 def _make_runtime(args: argparse.Namespace, *, base_url: str = "http://127.0.0.1:8000/v1") -> JobRuntime:
     return JobRuntime(
         base_url=base_url,
         profile_env=getattr(args, "profile_env", None),
         shell_mode=getattr(args, "shell", None),
-        compress_requests=_resolve_compress_flag(getattr(args, "compress_requests", None)),
+        compress_requests=getattr(args, "compress_requests", None),
         api_key=getattr(args, "api_key", None),
         profiles_dir=getattr(args, "profiles_dir", None),
-        include_batch_search_alias=bool(getattr(args, "batch_search_alias", False)),
+        include_batch_search_alias=getattr(args, "batch_search_alias", None),
         default_run_root_path=getattr(args, "run_root", None),
     )
+
+
+def _run_no_persist_setup(
+    args: argparse.Namespace,
+) -> tuple[ProfileRegistry | None, Any | None, WorkerPolicy, RuntimeHooks, bool]:
+    profile_registry = ProfileRegistry(profiles_dir=args.profiles_dir) if args.profiles_dir else None
+    profile_env = args.profile_env or os.environ.get("COLAB_WORKER_PROFILE_ENV", "").strip() or None
+    controller = _resolve_profile_controller(
+        args.base_url, profile_env, api_key=args.api_key
+    )
+    compress = (
+        bool(args.compress_requests)
+        if args.compress_requests is not None
+        else _parse_bool_env("COLAB_WORKER_COMPRESS_REQUESTS", False)
+    )
+    batch_search_alias = (
+        bool(args.batch_search_alias)
+        if args.batch_search_alias is not None
+        else _parse_bool_env("COLAB_WORKER_BATCH_SEARCH_ALIAS", False)
+    )
+    worker_policy = WorkerPolicy(
+        client_config=ClientConfig(base_url=args.base_url, compress_requests=compress)
+    )
+    hooks = RuntimeHooks(shell_mode=args.shell)
+    return profile_registry, controller, worker_policy, hooks, batch_search_alias
 
 
 def _copy_trajectory_if_requested(run_dir: Path, explicit_path: str | None) -> None:
@@ -234,6 +239,29 @@ def _copy_trajectory_if_requested(run_dir: Path, explicit_path: str | None) -> N
     shutil.copyfile(src, dst)
 
 
+def _run_persisted_cli_job(
+    args: argparse.Namespace,
+    start_coro_fn: Callable[[JobRuntime], Awaitable[Any]],
+) -> tuple[Any, dict[str, Any]] | None:
+    runtime = _make_runtime(args, base_url=args.base_url)
+    holder: dict[str, str | None] = {"job_id": None}
+
+    async def _exec() -> tuple[Any, dict[str, Any]]:
+        handle = await start_coro_fn(runtime)
+        holder["job_id"] = handle.job_id
+        res = await runtime.wait(handle.job_id, run_root=args.run_root)
+        return handle, res
+
+    try:
+        handle, res = asyncio.run(
+            _run_cli_job(runtime, _exec(), run_root=args.run_root, job_id_holder=holder)
+        )
+    except asyncio.CancelledError:
+        return None
+    _copy_trajectory_if_requested(handle.run_dir, args.trajectory)
+    return handle, res
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     if args.no_persist and args.workspace == "worktree":
         raise ValueError("--no-persist cannot be combined with --workspace worktree.")
@@ -247,35 +275,30 @@ def _cmd_run(args: argparse.Namespace) -> int:
     allowed_roots = _resolve_allowed_roots(args.target_root, args.allowed_root)
 
     if args.no_persist:
-        profile_registry = ProfileRegistry(profiles_dir=args.profiles_dir) if args.profiles_dir else None
-        controller = _resolve_profile_controller(
-            args.base_url, args.profile_env, api_key=args.api_key
-        )
-        compress = bool(args.compress_requests) if args.compress_requests is not None else (
-            os.environ.get("COLAB_WORKER_COMPRESS_REQUESTS", "").strip().lower() in ("1", "true", "yes", "on")
-        )
-        worker_policy = WorkerPolicy(
-            client_config=ClientConfig(base_url=args.base_url, compress_requests=compress)
-        )
-        hooks = RuntimeHooks(shell_mode=args.shell)
-        result = asyncio.run(
-            dispatch_one(
-                args.base_url,
-                args.target_root,
-                args.preset,
-                prompt,
-                json_schema=schema,
-                permission_mode=args.permission_mode,
-                policy=worker_policy,
-                allowed_roots=allowed_roots,
-                include_batch_search_alias=bool(args.batch_search_alias),
-                profile_registry=profile_registry,
-                controller=controller,
-                trajectory_path=args.trajectory,
-                api_key=args.api_key,
-                hooks=hooks,
+        profile_registry, controller, worker_policy, hooks, batch_search_alias = _run_no_persist_setup(args)
+        try:
+            result = asyncio.run(
+                _run_with_sigterm(
+                    lambda: dispatch_one(
+                        args.base_url,
+                        args.target_root,
+                        args.preset,
+                        prompt,
+                        json_schema=schema,
+                        permission_mode=args.permission_mode,
+                        policy=worker_policy,
+                        allowed_roots=allowed_roots,
+                        include_batch_search_alias=batch_search_alias,
+                        profile_registry=profile_registry,
+                        controller=controller,
+                        trajectory_path=args.trajectory,
+                        api_key=args.api_key,
+                        hooks=hooks,
+                    )
+                )
             )
-        )
+        except asyncio.CancelledError:
+            return 143
         if args.json:
             payload = {
                 "job_id": None,
@@ -298,35 +321,25 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 print(result.text)
         return 0 if result.status == "ok" else 1
 
-    runtime = _make_runtime(args, base_url=args.base_url)
-
-    async def _run_job() -> tuple[Any, dict[str, Any]]:
+    def _start(runtime: JobRuntime) -> Awaitable[Any]:
+        payload: dict[str, Any] = {"prompt": prompt}
         if schema is not None:
-            handle = await runtime.start(
-                "subagent",
-                payload={"prompt": prompt, "json_schema": schema},
-                preset=args.preset,
-                target_root=args.target_root,
-                permission_mode=args.permission_mode,
-                workspace=args.workspace,
-                run_root=args.run_root,
-                allowed_roots=allowed_roots,
-            )
-        else:
-            handle = await runtime.submit(
-                prompt,
-                args.preset,
-                args.target_root,
-                permission_mode=args.permission_mode,
-                workspace=args.workspace,
-                run_root=args.run_root,
-                allowed_roots=allowed_roots,
-            )
-        res = await runtime.wait(handle.job_id, run_root=args.run_root)
-        return handle, res
+            payload["json_schema"] = schema
+        return runtime.start(
+            "subagent",
+            payload=payload,
+            preset=args.preset,
+            target_root=args.target_root,
+            permission_mode=args.permission_mode,
+            workspace=args.workspace,
+            run_root=args.run_root,
+            allowed_roots=allowed_roots,
+        )
 
-    handle, res = asyncio.run(_run_job())
-    _copy_trajectory_if_requested(handle.run_dir, args.trajectory)
+    outcome = _run_persisted_cli_job(args, _start)
+    if outcome is None:
+        return 143
+    handle, res = outcome
 
     if args.json:
         payload = {
@@ -342,6 +355,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "loop_detected": res.get("loop_detected", False),
             "patch_path": res.get("patch_path"),
             "changed_files": res.get("changed_files", []),
+            "error_kind": res.get("error_kind"),
+            "error_message": res.get("error_message"),
             "summary": res.get("summary", {}),
         }
         print(json.dumps(payload, default=_json_default))
@@ -358,7 +373,14 @@ def _cmd_workflow(args: argparse.Namespace) -> int:
         raise ValueError("--no-persist cannot be combined with --workspace worktree.")
 
     script = _read_text_arg(args.script, args.script_file, "script")
-    wf_args = _load_optional_json(args.args, args.args_file, "args")
+    if args.args is not None and args.args_file is not None:
+        raise ValueError("Specify at most one of --args or --args-file.")
+    if args.args_file is not None:
+        wf_args = json.loads(Path(args.args_file).read_text(encoding="utf-8"))
+    elif args.args is not None:
+        wf_args = json.loads(args.args)
+    else:
+        wf_args = None
     if wf_args is not None and not isinstance(wf_args, Mapping):
         raise ValueError("--args / --args-file must decode to a JSON object.")
     model_map = json.loads(args.model_map) if args.model_map else None
@@ -367,36 +389,31 @@ def _cmd_workflow(args: argparse.Namespace) -> int:
     allowed_roots = _resolve_allowed_roots(args.target_root, args.allowed_root)
 
     if args.no_persist:
-        profile_registry = ProfileRegistry(profiles_dir=args.profiles_dir) if args.profiles_dir else None
-        controller = _resolve_profile_controller(
-            args.base_url, args.profile_env, api_key=args.api_key
-        )
-        compress = bool(args.compress_requests) if args.compress_requests is not None else (
-            os.environ.get("COLAB_WORKER_COMPRESS_REQUESTS", "").strip().lower() in ("1", "true", "yes", "on")
-        )
-        worker_policy = WorkerPolicy(
-            client_config=ClientConfig(base_url=args.base_url, compress_requests=compress)
-        )
-        hooks = RuntimeHooks(shell_mode=args.shell)
-        result = asyncio.run(
-            run_workflow(
-                base_url=args.base_url,
-                target_root=args.target_root,
-                default_preset=args.preset,
-                script=script,
-                args=wf_args,
-                permission_mode=args.permission_mode,
-                policy=worker_policy,
-                allowed_roots=allowed_roots,
-                include_batch_search_alias=bool(args.batch_search_alias),
-                model_map=model_map,
-                profile_registry=profile_registry,
-                controller=controller,
-                trajectory_path=args.trajectory,
-                api_key=args.api_key,
-                hooks=hooks,
+        profile_registry, controller, worker_policy, hooks, batch_search_alias = _run_no_persist_setup(args)
+        try:
+            result = asyncio.run(
+                _run_with_sigterm(
+                    lambda: run_workflow(
+                        base_url=args.base_url,
+                        target_root=args.target_root,
+                        default_preset=args.preset,
+                        script=script,
+                        args=wf_args,
+                        permission_mode=args.permission_mode,
+                        policy=worker_policy,
+                        allowed_roots=allowed_roots,
+                        include_batch_search_alias=batch_search_alias,
+                        model_map=model_map,
+                        profile_registry=profile_registry,
+                        controller=controller,
+                        trajectory_path=args.trajectory,
+                        api_key=args.api_key,
+                        hooks=hooks,
+                    )
+                )
             )
-        )
+        except asyncio.CancelledError:
+            return 143
         if args.json:
             payload = {
                 "job_id": None,
@@ -418,10 +435,9 @@ def _cmd_workflow(args: argparse.Namespace) -> int:
                 print(json.dumps(result.value, ensure_ascii=False, indent=2, default=_json_default))
         return 0 if result.status == "ok" else 1
 
-    runtime = _make_runtime(args, base_url=args.base_url)
-
-    async def _run_wf_job() -> tuple[Any, dict[str, Any]]:
-        handle = await runtime.submit_workflow(
+    outcome = _run_persisted_cli_job(
+        args,
+        lambda runtime: runtime.submit_workflow(
             script=script,
             preset=args.preset,
             target_root=args.target_root,
@@ -431,12 +447,11 @@ def _cmd_workflow(args: argparse.Namespace) -> int:
             args=wf_args,
             model_map=model_map,
             allowed_roots=allowed_roots,
-        )
-        res = await runtime.wait(handle.job_id, run_root=args.run_root)
-        return handle, res
-
-    handle, res = asyncio.run(_run_wf_job())
-    _copy_trajectory_if_requested(handle.run_dir, args.trajectory)
+        ),
+    )
+    if outcome is None:
+        return 143
+    handle, res = outcome
 
     if args.json:
         payload = {
@@ -450,6 +465,8 @@ def _cmd_workflow(args: argparse.Namespace) -> int:
             "trajectory_path": str(handle.run_dir / "trajectory.jsonl"),
             "patch_path": res.get("patch_path"),
             "changed_files": res.get("changed_files", []),
+            "error_kind": res.get("error_kind"),
+            "error_message": res.get("error_message"),
             "summary": res.get("summary", {}),
             "workers": res.get("workers", []),
         }
@@ -488,12 +505,19 @@ def _cmd_jobs(args: argparse.Namespace) -> int:
 
     if action == "resume":
         prompt = _read_text_arg(args.prompt, args.prompt_file, "prompt")
+        holder: dict[str, str | None] = {"job_id": None}
 
         async def _do_resume() -> dict[str, Any]:
             handle = await runtime.resume(args.job_id, prompt, run_root=args.run_root)
+            holder["job_id"] = handle.job_id
             return await runtime.wait(handle.job_id, run_root=args.run_root)
 
-        res = asyncio.run(_do_resume())
+        try:
+            res = asyncio.run(
+                _run_cli_job(runtime, _do_resume(), run_root=args.run_root, job_id_holder=holder)
+            )
+        except asyncio.CancelledError:
+            return 143
         print(json.dumps(res, ensure_ascii=False, indent=None if args.json else 2, default=_json_default))
         return 0 if res.get("status") == "ok" else 1
 
@@ -514,70 +538,181 @@ def _cmd_jobs(args: argparse.Namespace) -> int:
     raise ValueError(f"Unsupported jobs action: {action}")
 
 
+async def _run_with_sigterm(
+    coro_factory: Callable[[], Awaitable[_T]],
+    *,
+    on_sigterm: Callable[[asyncio.Task[Any] | None], asyncio.Task[Any] | None] | None = None,
+) -> _T:
+    """Run a coroutine with idempotent POSIX SIGTERM handling yielding ``CancelledError`` (exit 143)."""
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+    cancel_task: asyncio.Task[Any] | None = None
+    sigterm_received = False
+    handler_installed = False
+
+    def _handle_sigterm() -> None:
+        nonlocal cancel_task, sigterm_received
+        if sigterm_received:
+            return
+        sigterm_received = True
+        if on_sigterm is not None:
+            cancel_task = on_sigterm(main_task)
+        elif main_task is not None and not main_task.done():
+            main_task.cancel()
+
+    if os.name != "nt":
+        try:
+            loop.add_signal_handler(signal.SIGTERM, _handle_sigterm)
+            handler_installed = True
+        except (NotImplementedError, RuntimeError, ValueError):
+            handler_installed = False
+    try:
+        try:
+            return await coro_factory()
+        finally:
+            if handler_installed:
+                try:
+                    loop.remove_signal_handler(signal.SIGTERM)
+                except (NotImplementedError, RuntimeError, ValueError):
+                    pass
+            if cancel_task is not None:
+                try:
+                    await cancel_task
+                except Exception:
+                    pass
+    finally:
+        if sigterm_received:
+            raise asyncio.CancelledError()
+
+
+async def _run_cli_job(
+    runtime: JobRuntime,
+    coro: Awaitable[_T],
+    *,
+    run_root: str | Path | None = None,
+    job_id_holder: dict[str, str | None] | None = None,
+) -> _T:
+    """Run a CLI job coroutine with idempotent POSIX SIGTERM -> ``runtime.cancel`` handling."""
+
+    def _cancel_active(main_task: asyncio.Task[Any] | None) -> asyncio.Task[Any] | None:
+        active_id = job_id_holder.get("job_id") if job_id_holder is not None else None
+        if active_id is not None and runtime.has_active_task(active_id, run_root=run_root):
+            return asyncio.create_task(runtime.cancel(active_id, run_root=run_root))
+        if main_task is not None and not main_task.done():
+            main_task.cancel()
+        return None
+
+    return await _run_with_sigterm(lambda: coro, on_sigterm=_cancel_active)
+
+
 def _cmd_remote_exec(args: argparse.Namespace) -> int:
     spec_data = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    api_key = os.environ.pop("COLAB_WORKER_API_KEY", None) or spec_data.get("api_key")
+    base_url = str(spec_data.get("base_url") or "http://127.0.0.1:8000/v1")
+    remote_profile_env = os.environ.get("COLAB_WORKER_PROFILE_ENV", "").strip() or None
+    if remote_profile_env:
+        controller = _resolve_profile_controller(base_url, remote_profile_env, api_key=api_key)
+    elif spec_data.get("concurrency_policy") is not None:
+        controller = get_concurrency_controller(
+            base_url,
+            policy=ConcurrencyPolicy.from_dict(spec_data["concurrency_policy"]),
+            api_key=api_key,
+        )
+    else:
+        controller = None
     runtime = JobRuntime(
-        base_url=str(spec_data.get("base_url") or "http://127.0.0.1:8000/v1"),
+        base_url=base_url,
         shell_mode=spec_data.get("shell_mode"),
         compress_requests=bool(spec_data.get("compress_requests", False)),
-        api_key=spec_data.get("api_key"),
+        api_key=api_key,
         include_batch_search_alias=bool(spec_data.get("include_batch_search_alias", False)),
         default_run_root_path=args.run_root,
+        controller=controller,
     )
-    res = asyncio.run(runtime.run_existing_spec(spec_data, run_root=args.run_root))
+    holder: dict[str, str | None] = {
+        "job_id": str(spec_data["job_id"]) if spec_data.get("job_id") else None
+    }
+    try:
+        res = asyncio.run(
+            _run_cli_job(
+                runtime,
+                runtime.run_existing_spec(spec_data, run_root=args.run_root),
+                run_root=args.run_root,
+                job_id_holder=holder,
+            )
+        )
+    except asyncio.CancelledError:
+        return 143
     return 0 if res.get("status") == "ok" else 1
 
 
 def _cmd_cache(args: argparse.Namespace) -> int:
-    env_values = _resolve_cache_env(args)
-    if args.cache_action == "key":
+    if args.cache_action == "key" and not args.detect:
+        env_values = _resolve_cache_env(args)
         key = compute_compile_cache_key(
-            sm_arch=env_values.get("SM_ARCH", ""),
-            model_id=env_values.get("MODEL_ID", ""),
-            model_rev=env_values.get("MODEL_REV", ""),
-            vllm_version=env_values.get("VLLM_VERSION", ""),
-            torch_version=env_values.get("TORCH_VERSION", ""),
-            cuda_version=env_values.get("CUDA_VERSION", ""),
-            python_version=env_values.get("PYTHON_VERSION", ""),
-            kv_cache_dtype=env_values.get("KV_CACHE_DTYPE", ""),
-            indexer_kv_dtype=env_values.get("INDEXER_KV_DTYPE", ""),
-            max_num_seqs=env_values.get("MAX_NUM_SEQS", ""),
-            max_num_batched_tokens=env_values.get("MAX_NUM_BATCHED_TOKENS", ""),
-            max_model_len=env_values.get("MAX_MODEL_LEN", ""),
-            language_model_only=env_values.get("LANGUAGE_MODEL_ONLY", ""),
-            spec_config=env_values.get("SPEC_CONFIG", ""),
-            engram_config=env_values.get("ENGRAM_CONFIG", ""),
-            hf_overrides=env_values.get("HF_OVERRIDES", ""),
+            **{attr: env_values.get(env_name, "") for env_name, attr in _CACHE_DIM_ATTRS}
         )
         print(key)
         return 0
 
-    script_path = _DEFAULT_REPO_ROOT / "server" / "cache_sync.sh"
-    if not script_path.is_file():
-        print(f"cache_sync.sh not found at {script_path}", file=sys.stderr)
+    server_dir = _resolve_bundled_dir("server")
+    script_path = (server_dir / "cache_sync.sh") if server_dir is not None else None
+    if script_path is None or not script_path.is_file():
+        print("cache_sync.sh not found in bundled or repo server directory.", file=sys.stderr)
         return 1
 
-    child_env = dict(os.environ)
-    child_env.update(env_values)
-    child_env["RELEASE_REPO"] = args.repo
-    child_env["RELEASE_TAG"] = args.tag
-    child_env["TRITON_CACHE_DIR"] = args.cache_dir
-    child_env["FLASHINFER_CACHE_DIR"] = args.flashinfer_cache_dir
-    child_env["TORCHINDUCTOR_CACHE_DIR"] = args.torchinductor_cache_dir
+    bash_bin = _resolve_windows_bash() if os.name == "nt" else shutil.which("bash")
+    if not bash_bin:
+        print("bash executable not found (install Git Bash on Windows).", file=sys.stderr)
+        return 1
 
-    cmd = ["bash", str(script_path), args.cache_action]
+    # Single .env parser lives in cache_sync.sh: pass caller env + explicit non-None CLI flags only.
+    child_env = dict(os.environ)
+    child_env["MSYS_NO_PATHCONV"] = "1"
+    child_env["MSYS2_ARG_CONV_EXCL"] = "*"
+    child_env["CW_PYTHON"] = sys.executable
+
+    for env_name, attr_name in _CACHE_DIM_ATTRS:
+        cli_val = getattr(args, attr_name)
+        if cli_val is not None:
+            child_env[env_name] = str(cli_val)
+
+    # Guard storage/release env assignments on non-None (SM-01) and pass as CLI flags
+    # so CLI > caller env > PROFILE_ENV > defaults holds identically inside cache_sync.sh.
+    cmd = [bash_bin, str(script_path), args.cache_action]
     if args.profile_env:
         cmd.extend(["--profile-env", args.profile_env])
+    storage_flag_map = (
+        ("--repo", args.repo),
+        ("--tag", args.tag),
+        ("--cache-dir", args.cache_dir),
+        ("--flashinfer-cache-dir", args.flashinfer_cache_dir),
+        ("--torchinductor-cache-dir", args.torchinductor_cache_dir),
+    )
+    for flag_name, cli_val in storage_flag_map:
+        if cli_val is not None:
+            cmd.extend([flag_name, cli_val])
+
     proc = subprocess.run(cmd, env=child_env, check=False)
     return proc.returncode
 
 
-def _add_execution_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--shell", choices=("auto", "bash", "powershell"), default=None)
-    parser.add_argument("--workspace", choices=("inherit", "worktree"), default="inherit")
+def _add_runtime_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--base-url", required=True)
     parser.add_argument("--run-root", default=None)
+    parser.add_argument("--profile-env", default=None, help="Optional hardware Profile .env file for concurrency overrides.")
+    parser.add_argument("--shell", choices=("auto", "bash", "powershell"), default=None)
+    parser.add_argument("--compress-requests", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--batch-search-alias", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--profiles-dir", default=None)
+    parser.add_argument("--api-key", default=None)
+    parser.add_argument("--json", action="store_true")
+
+
+def _add_execution_flags(parser: argparse.ArgumentParser) -> None:
+    _add_runtime_flags(parser)
+    parser.add_argument("--workspace", choices=("inherit", "worktree"), default="inherit")
     parser.add_argument("--no-persist", action="store_true")
-    parser.add_argument("--compress-requests", action="store_true", default=None)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -594,7 +729,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_presets.set_defaults(handler=_cmd_presets)
 
     p_run = sub.add_parser("run", help="Dispatch a single subagent task via JobRuntime.")
-    p_run.add_argument("--base-url", required=True)
     p_run.add_argument("--target-root", required=True)
     p_run.add_argument("--preset", required=True)
     p_run.add_argument("--prompt", default=None)
@@ -602,17 +736,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--schema-file", default=None)
     p_run.add_argument("--permission-mode", choices=("read_only", "coding"), default="read_only")
     p_run.add_argument("--allowed-root", action="append", default=None, help="Additional read-only reference root (repeatable).")
-    p_run.add_argument("--profile-env", default=None, help="Optional hardware Profile .env file for concurrency overrides.")
-    p_run.add_argument("--batch-search-alias", action="store_true")
     p_run.add_argument("--trajectory", default=None)
-    p_run.add_argument("--profiles-dir", default=None)
-    p_run.add_argument("--api-key", default=None)
     _add_execution_flags(p_run)
-    p_run.add_argument("--json", action="store_true")
     p_run.set_defaults(handler=_cmd_run)
 
     p_wf = sub.add_parser("workflow", help="Execute a workflow script via JobRuntime.")
-    p_wf.add_argument("--base-url", required=True)
     p_wf.add_argument("--target-root", required=True)
     p_wf.add_argument("--preset", required=True)
     p_wf.add_argument("--script", default=None)
@@ -621,14 +749,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf.add_argument("--args-file", default=None)
     p_wf.add_argument("--permission-mode", choices=("read_only", "coding"), default="read_only")
     p_wf.add_argument("--allowed-root", action="append", default=None, help="Additional read-only reference root (repeatable).")
-    p_wf.add_argument("--profile-env", default=None, help="Optional hardware Profile .env file for concurrency overrides.")
-    p_wf.add_argument("--batch-search-alias", action="store_true")
     p_wf.add_argument("--model-map", default=None)
     p_wf.add_argument("--trajectory", default=None)
-    p_wf.add_argument("--profiles-dir", default=None)
-    p_wf.add_argument("--api-key", default=None)
     _add_execution_flags(p_wf)
-    p_wf.add_argument("--json", action="store_true")
     p_wf.set_defaults(handler=_cmd_workflow)
 
     p_jobs = sub.add_parser("jobs", help="Inspect, resume, cancel, or clean up persisted jobs.")
@@ -655,14 +778,7 @@ def build_parser() -> argparse.ArgumentParser:
     pj_resume.add_argument("job_id")
     pj_resume.add_argument("--prompt", default=None)
     pj_resume.add_argument("--prompt-file", default=None)
-    pj_resume.add_argument("--base-url", required=True)
-    pj_resume.add_argument("--run-root", default=None)
-    pj_resume.add_argument("--profile-env", default=None)
-    pj_resume.add_argument("--shell", choices=("auto", "bash", "powershell"), default=None)
-    pj_resume.add_argument("--compress-requests", action="store_true", default=None)
-    pj_resume.add_argument("--profiles-dir", default=None)
-    pj_resume.add_argument("--api-key", default=None)
-    pj_resume.add_argument("--json", action="store_true")
+    _add_runtime_flags(pj_resume)
     pj_resume.set_defaults(handler=_cmd_jobs)
 
     pj_cancel = jobs_sub.add_parser("cancel", help="Cancel a job.")
@@ -683,30 +799,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_remote_exec.add_argument("--run-root", required=True)
     p_remote_exec.set_defaults(handler=_cmd_remote_exec)
 
-    p_cache = sub.add_parser("cache", help="Compute or sync 7-dim Compile Cache Keys.")
+    p_cache = sub.add_parser(
+        "cache",
+        help="Compute deterministic 7-dim Compile Cache Keys (use --detect to probe host via cache_sync.sh) or sync caches.",
+    )
     p_cache.add_argument("cache_action", choices=("key", "pull", "push"))
+    p_cache.add_argument(
+        "--detect",
+        action="store_true",
+        help="Delegate 'cache key' host probing (GPU/torch/vllm/cuda/python) to server/cache_sync.sh.",
+    )
     p_cache.add_argument("--profile-env", default=None)
-    p_cache.add_argument("--repo", default=_DEFAULT_CACHE_REPO)
-    p_cache.add_argument("--tag", default=_DEFAULT_CACHE_TAG)
-    p_cache.add_argument("--cache-dir", default=_DEFAULT_CACHE_DIR)
-    p_cache.add_argument("--flashinfer-cache-dir", default=_DEFAULT_FLASHINFER_CACHE_DIR)
-    p_cache.add_argument("--torchinductor-cache-dir", default=_DEFAULT_TORCHINDUCTOR_CACHE_DIR)
-    p_cache.add_argument("--sm-arch", default=None)
-    p_cache.add_argument("--model-id", default=None)
-    p_cache.add_argument("--model-rev", default=None)
-    p_cache.add_argument("--vllm-version", default=None)
-    p_cache.add_argument("--torch-version", default=None)
-    p_cache.add_argument("--cuda-version", default=None)
-    p_cache.add_argument("--python-version", default=None)
-    p_cache.add_argument("--kv-cache-dtype", default=None)
-    p_cache.add_argument("--indexer-kv-dtype", default=None)
-    p_cache.add_argument("--max-num-seqs", default=None)
-    p_cache.add_argument("--max-num-batched-tokens", default=None)
-    p_cache.add_argument("--max-model-len", default=None)
-    p_cache.add_argument("--language-model-only", default=None)
-    p_cache.add_argument("--spec-config", default=None)
-    p_cache.add_argument("--engram-config", default=None)
-    p_cache.add_argument("--hf-overrides", default=None)
+    p_cache.add_argument("--repo", default=None)
+    p_cache.add_argument("--tag", default=None)
+    p_cache.add_argument("--cache-dir", default=None)
+    p_cache.add_argument("--flashinfer-cache-dir", default=None)
+    p_cache.add_argument("--torchinductor-cache-dir", default=None)
+    for _env_name, attr_name in _CACHE_DIM_ATTRS:
+        p_cache.add_argument(f"--{attr_name.replace('_', '-')}", default=None)
     p_cache.set_defaults(handler=_cmd_cache)
 
     return parser

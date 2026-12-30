@@ -25,7 +25,7 @@ Key design properties:
 - **Single unified entry**: Every Mechanism calls `core/worker.py` and inherits hard `thinking_token_budget` clamping, two-stage hybrid Prefix-Cache-safe context compaction (`85%` Stage-1 micro-compaction with `80%` anti-thrash escalation / `92%` Stage-2 LLM semantic handoff), pre-call `core/schema.py` normalization, loop guards, and append-only Trajectory telemetry.
 - **Two Execution Planes**: `local` executes tools against the caller's workspace over a remote inference URL; `remote` runs detached `nohup` snapshots against `127.0.0.1` on the Runtime Server host.
 - **Adaptive concurrency**: Gates request admission via `/v1/models` and Prometheus `/metrics` using per-GPU watermarks loaded from `.env` (fallback conservative defaults: `vllm:kv_cache_usage_perc < 0.80` and `vllm:num_requests_waiting == 0` at high KV), falling back to semaphore + HTTP 429 AIMD backoff when `/metrics` is absent.
-- **Lean dependencies & zero private coupling**: Standard leaf dependencies (`openai`/`httpx`, `jsonschema`, official `mcp` Python SDK, system `ripgrep`), Claude/Codex 6 built-in primitives under explicit Permission Modes (`read_only`, `coding`), and `eager`/`lazy` Tool Loading Modes.
+- **Lean dependencies & zero private coupling**: Standard leaf dependencies (`httpx`, `jsonschema`, `uvicorn`, official `mcp` Python SDK, system `ripgrep`), Claude/Codex 6 built-in primitives under explicit Permission Modes (`read_only`, `coding`), and `eager`/`lazy` Tool Loading Modes.
 - **Lightweight Git tree**: Compile caches live exclusively as GitHub Releases Assets keyed by a multi-dimensional Compile Cache Key—never committed to Git.
 
 ## Repository Structure
@@ -34,7 +34,7 @@ Key design properties:
 colab-worker/
 ├── AGENTS.md
 ├── GLOSSARY.md
-├── pyproject.toml                   # Lean leaf deps: openai / httpx, jsonschema, mcp
+├── pyproject.toml                   # Lean leaf deps: httpx, jsonschema, uvicorn, mcp
 ├── profiles/                        # Model × hardware declarative configs
 │   └── qwen4-35b-a3b/
 │       ├── presets.json             # 4 native tiers (none / low / high / xhigh)
@@ -46,7 +46,7 @@ colab-worker/
 │   ├── __main__.py                  # python -m colab_worker entry point
 │   ├── core/                        # client, context, schema, trajectory, worker, tools/
 │   ├── mechanisms/                  # dispatch.py, workflow.py, jobs.py (JobRuntime)
-│   ├── ops/                         # tunnel.py, remote_jobs.py (Phase 2A); colab_runtime.py (Phase 2B)
+│   ├── ops/                         # tunnel.py, remote_jobs.py, remote_entry.py (Phase 2A); colab_runtime.py (Phase 2B)
 │   └── interfaces/                  # cli.py (cw presets/run/workflow/jobs/cache); mcp_server.py (Phase 2B)
 ├── tests/                           # Zero-CU offline unit + mock OpenAI + workflow + MCP tests
 └── docs/
@@ -76,6 +76,7 @@ cw jobs list
 ## Documentation
 
 - [GLOSSARY.md](GLOSSARY.md) — Canonical domain vocabulary and avoided synonyms
+- [docs/adr/0000-operating-context-and-boundaries.md](docs/adr/0000-operating-context-and-boundaries.md) — Project boundary baseline: single-user operating context, trust/concurrency/failure contracts, external surfaces, and explicit non-goals
 - [docs/adr/0001-layered-architecture-and-mechanisms.md](docs/adr/0001-layered-architecture-and-mechanisms.md) — Four-layer unidirectional architecture and portable Mechanisms
 - [docs/adr/0002-tool-reuse-and-lean-dependencies.md](docs/adr/0002-tool-reuse-and-lean-dependencies.md) — Lean dependencies, tool reuse, Permission Modes, and schema normalization
 - [docs/adr/0003-decoupled-server-adaptive-concurrency-and-release-cache.md](docs/adr/0003-decoupled-server-adaptive-concurrency-and-release-cache.md) — Decoupled Runtime Server, adaptive concurrency, and Release compile caches

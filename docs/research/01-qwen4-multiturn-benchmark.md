@@ -1,5 +1,7 @@
 # Qwen4-35B-A3B Multi-Turn Agentic Code Audit Benchmark
 
+> **Historical Snapshot (A100 40GB Baseline)**: Chronological primary-source log from the initial A100-SXM4-40GB (`AWQ-W4A16`) calibration. Later G4 96GB (`sm120`) calibrations, locked `presets.json` budgets, and L2 hybrid compaction defaults supersede provisional numbers here; see [02-live-calibration-and-qwen38-27b.md](02-live-calibration-and-qwen38-27b.md) and active `profiles/` for current settings.
+
 Empirical primary-source validation evaluating open-weight `Qwen/Qwen4-35B-A3B` served via vLLM on Colab GPUs as a multi-turn agentic worker model behind `colab-worker`. Downstream review and signoff workflow policies remain the caller's concern. All calibration data below was collected on read-only `git archive` snapshots with unmodified downstream multi-pass workflows.
 
 ## 1. Hardware, Software Stack, and Serving Telemetry

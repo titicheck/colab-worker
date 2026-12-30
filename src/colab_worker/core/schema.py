@@ -9,8 +9,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
-_INT_STR_RE = re.compile(r"^[+-]?\d+$")
-_CODE_FENCE_RE = re.compile(r"^\s*```[a-zA-Z0-9_+-]*\s*\n(.*?)\n?\s*```\s*$", re.DOTALL)
+_INT_STR_RE = re.compile(r"^[+-]?\d+$", re.ASCII)
 
 
 def _canon_key(key: str) -> str:
@@ -47,11 +46,39 @@ def _items_schema(prop_schema: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def strip_code_fence(text: str) -> str:
-    """Strip a single outer Markdown code fence if present."""
-    match = _CODE_FENCE_RE.match(text)
-    if match:
-        return match.group(1).strip()
-    return text.strip()
+    """Strip a single outer Markdown code fence if present (linear scan)."""
+    s = text.strip()
+    if not s.startswith("```"):
+        return s
+    nl = s.find("\n")
+    if nl == -1:
+        return s
+    info = s[3:nl].rstrip(" \t\r")
+    if not all(ch.isascii() and (ch.isalnum() or ch in "_+-") for ch in info):
+        return s
+    body_start = nl + 1
+    if not s.endswith("```"):
+        return s
+    close_idx = len(s) - 3
+    line_start = s.rfind("\n", body_start - 1, close_idx) + 1
+    if s[line_start:close_idx].strip(" \t"):
+        return s
+    return s[body_start:line_start].strip()
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise json.JSONDecodeError(f"Non-finite JSON constant: {token}", "", 0)
+
+
+def parse_json_strict(raw: str | bytes) -> Any:
+    """Parse JSON strictly per RFC 8259, rejecting NaN/Infinity/-Infinity."""
+    try:
+        return json.loads(raw, parse_constant=_reject_non_finite_constant)
+    except json.JSONDecodeError:
+        raise
+    except ValueError as exc:
+        text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else raw
+        raise json.JSONDecodeError(str(exc), text, 0) from exc
 
 
 def _try_parse_json(text: str) -> tuple[bool, Any]:
@@ -59,13 +86,19 @@ def _try_parse_json(text: str) -> tuple[bool, Any]:
     if not cleaned:
         return False, None
     try:
-        return True, json.loads(cleaned)
+        return True, parse_json_strict(cleaned)
     except json.JSONDecodeError:
         return False, None
 
 
-def _normalize_value(value: Any, prop_schema: dict[str, Any]) -> tuple[Any, int]:
-    if not isinstance(prop_schema, dict):
+def _normalize_value(
+    value: Any,
+    prop_schema: dict[str, Any],
+    *,
+    _depth: int = 0,
+    _max_depth: int = 32,
+) -> tuple[Any, int]:
+    if _depth >= _max_depth or not isinstance(prop_schema, dict):
         return value, 0
 
     expected = _expected_types(prop_schema)
@@ -87,12 +120,20 @@ def _normalize_value(value: Any, prop_schema: dict[str, Any]) -> tuple[Any, int]
 
         if "integer" in expected and "number" not in expected:
             if _INT_STR_RE.match(stripped):
-                return int(stripped), 1
+                try:
+                    return int(stripped), 1
+                except (ValueError, TypeError):
+                    return value, 0
             return value, 0
 
         if "number" in expected:
             if "integer" in expected and _INT_STR_RE.match(stripped):
-                return int(stripped), 1
+                try:
+                    return int(stripped), 1
+                except (ValueError, TypeError):
+                    return value, 0
+            if "_" in stripped:
+                return value, 0
             try:
                 num = float(stripped)
             except ValueError:
@@ -101,35 +142,56 @@ def _normalize_value(value: Any, prop_schema: dict[str, Any]) -> tuple[Any, int]
                 return num, 1
             return value, 0
 
-        if "array" in expected:
+        if "array" in expected or "object" in expected:
             parsed_ok, parsed = _try_parse_json(value)
-            if parsed_ok and isinstance(parsed, list):
+            if parsed_ok and "array" in expected and isinstance(parsed, list):
                 value = parsed
                 norm_count += 1
-            else:
+            elif parsed_ok and "object" in expected and isinstance(parsed, dict):
+                value = parsed
+                norm_count += 1
+            elif "array" in expected and "object" not in expected:
                 item_schema = _items_schema(prop_schema)
                 if item_schema is not None and "string" in _expected_types(item_schema):
                     return [value], 1
                 return value, 0
-
-        elif "object" in expected:
-            parsed_ok, parsed = _try_parse_json(value)
-            if parsed_ok and isinstance(parsed, dict):
-                value = parsed
-                norm_count += 1
             else:
                 return value, 0
 
-    if isinstance(value, dict) and isinstance(prop_schema.get("properties"), dict):
-        nested, nested_count = normalize_arguments(value, prop_schema)
-        return nested, norm_count + nested_count
+    if isinstance(value, dict):
+        obj_schema: dict[str, Any] | None = None
+        if isinstance(prop_schema.get("properties"), dict):
+            obj_schema = prop_schema
+        else:
+            candidates: list[dict[str, Any]] = []
+            for branch_key in ("anyOf", "oneOf"):
+                branches = prop_schema.get(branch_key)
+                if isinstance(branches, list):
+                    for branch in branches:
+                        if isinstance(branch, dict) and isinstance(branch.get("properties"), dict):
+                            candidates.append(branch)
+            if len(candidates) == 1:
+                obj_schema = candidates[0]
+        if obj_schema is not None:
+            nested, nested_count = normalize_arguments(
+                value,
+                obj_schema,
+                _depth=_depth + 1,
+                _max_depth=_max_depth,
+            )
+            return nested, norm_count + nested_count
 
     if isinstance(value, list):
         item_schema = _items_schema(prop_schema)
         if item_schema is not None:
             new_items: list[Any] = []
             for item in value:
-                coerced_item, c = _normalize_value(item, item_schema)
+                coerced_item, c = _normalize_value(
+                    item,
+                    item_schema,
+                    _depth=_depth + 1,
+                    _max_depth=_max_depth,
+                )
                 new_items.append(coerced_item)
                 norm_count += c
             value = new_items
@@ -137,12 +199,18 @@ def _normalize_value(value: Any, prop_schema: dict[str, Any]) -> tuple[Any, int]
     return value, norm_count
 
 
-def normalize_arguments(args: dict[str, Any], schema: dict[str, Any]) -> tuple[dict[str, Any], int]:
+def normalize_arguments(
+    args: dict[str, Any],
+    schema: dict[str, Any],
+    *,
+    _depth: int = 0,
+    _max_depth: int = 32,
+) -> tuple[dict[str, Any], int]:
     """Normalize tool arguments against a JSON Schema without mutating the input dict.
 
     Returns ``(normalized_args, norm_count)``.
     """
-    if not isinstance(args, dict):
+    if _depth >= _max_depth or not isinstance(args, dict):
         return args, 0
 
     properties = schema.get("properties") if isinstance(schema, dict) else None
@@ -168,7 +236,12 @@ def normalize_arguments(args: dict[str, Any], schema: dict[str, Any]) -> tuple[d
 
         prop_schema = properties.get(target_key)
         if isinstance(prop_schema, dict):
-            val, count = _normalize_value(raw_val, prop_schema)
+            val, count = _normalize_value(
+                raw_val,
+                prop_schema,
+                _depth=_depth + 1,
+                _max_depth=_max_depth,
+            )
             norm_count += count
         else:
             val = raw_val
@@ -182,26 +255,28 @@ def unwrap_finish_payload(
     schema: dict[str, Any] | None = None,
 ) -> tuple[Any, int]:
     """Unwrap fenced/stringified JSON ``finish`` payloads and normalize if structured."""
-    norm_count = 0
-    value = payload
+    if schema is None or not isinstance(schema, dict):
+        effective_schema: dict[str, Any] = {"anyOf": [{"type": "object"}, {"type": "array"}]}
+    elif not _expected_types(schema):
+        effective_schema = {**schema, "anyOf": [{"type": "object"}, {"type": "array"}]}
+    else:
+        effective_schema = schema
+    return _normalize_value(payload, effective_schema)
 
-    if isinstance(value, str):
-        parsed_ok, parsed = _try_parse_json(value)
-        if parsed_ok:
-            expected = _expected_types(schema) if isinstance(schema, dict) else {"object", "array"}
-            if not expected:
-                expected = {"object", "array"}
-            if ("object" in expected and isinstance(parsed, dict)) or (
-                "array" in expected and isinstance(parsed, list)
-            ):
-                value = parsed
-                norm_count += 1
 
-    if isinstance(value, dict) and isinstance(schema, dict):
-        value, nested_count = normalize_arguments(value, schema)
-        norm_count += nested_count
-
-    return value, norm_count
+def _find_non_finite_paths(value: Any, prefix: str = "") -> list[str]:
+    found: list[str] = []
+    if isinstance(value, float) and not math.isfinite(value):
+        found.append(f"{prefix or '<root>'}: non-finite float {value!r} is not allowed")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            child = f"{prefix}.{k}" if prefix else str(k)
+            found.extend(_find_non_finite_paths(v, child))
+    elif isinstance(value, (list, tuple)):
+        for i, item in enumerate(value):
+            child = f"{prefix}.{i}" if prefix else str(i)
+            found.extend(_find_non_finite_paths(item, child))
+    return found
 
 
 def validate_arguments(args: Any, schema: dict[str, Any]) -> list[str]:
@@ -218,6 +293,7 @@ def validate_arguments(args: Any, schema: dict[str, Any]) -> list[str]:
     for err in errors:
         path = ".".join(str(p) for p in err.absolute_path) if err.absolute_path else "<root>"
         diagnostics.append(f"{path}: {err.message}")
+    diagnostics.extend(_find_non_finite_paths(args))
     return diagnostics
 
 

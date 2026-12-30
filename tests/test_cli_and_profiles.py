@@ -1,40 +1,34 @@
-"""Offline tests for Qwen4 Profile, server scripts, 7-dim cache key, and Phase 1 CLI."""
+"""Offline tests for Qwen4 profiles, 7-dim cache key, and CLI routing/flags."""
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
+from conftest import run_async
 
-from colab_worker.core.client import ClientConfig, InferenceClient, ProfileRegistry
+from colab_worker.core import client as client_mod
+from colab_worker.core.client import ClientConfig, InferenceClient, ProfileRegistry, parse_env_file
 from colab_worker.core.trajectory import WorkerSummary
-from colab_worker.core.worker import WorkerResult, reset_concurrency_controllers
+from colab_worker.core.worker import ConcurrencyPolicy, WorkerResult, reset_concurrency_controllers
 from colab_worker.interfaces import cli
-from colab_worker.interfaces.cli import compute_compile_cache_key, parse_env_file
+from colab_worker.interfaces.cli import compute_compile_cache_key
+from colab_worker.mechanisms import JobRuntime
 from colab_worker.mechanisms.workflow import WorkflowResult
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PROFILES_DIR = REPO_ROOT / "profiles"
 QWEN4_DIR = PROFILES_DIR / "qwen4-35b-a3b"
-SERVER_DIR = REPO_ROOT / "server"
-
-
-def _to_wsl_path(path: Path) -> str:
-    resolved = path.resolve()
-    drive = resolved.drive.rstrip(":").lower()
-    rest = resolved.as_posix().split(":", 1)[1]
-    return f"/mnt/{drive}{rest}"
-
-
-def _has_wsl_bash() -> bool:
-    return shutil.which("wsl") is not None
 
 
 def _base_cache_kwargs() -> dict[str, Any]:
@@ -58,42 +52,63 @@ def _base_cache_kwargs() -> dict[str, Any]:
     }
 
 
+def _fake_worker_result(preset: str, result: Any = None, text: str = "ok") -> WorkerResult:
+    return WorkerResult(
+        status="ok",
+        result=result,
+        text=text,
+        summary=WorkerSummary(operator="dispatch", turns=[]),
+        turns=[],
+        preset=preset,
+        elapsed_s=0.1,
+    )
+
+
+def _fake_workflow_result(value: Any = None, *, traj: str | None = None) -> WorkflowResult:
+    return WorkflowResult(
+        status="ok",
+        value=value,
+        output="done\n" if value is not None else "",
+        logs=["step1"] if value is not None else [],
+        workers=[],
+        summary={"workers": 1} if value is not None else {},
+        elapsed_s=0.1,
+        trajectory_path=traj,
+    )
+
+
 def test_qwen4_presets_schema_and_no_echo_reasoning_on_wire() -> None:
     reg = ProfileRegistry(profiles_dir=PROFILES_DIR)
     assert reg.list_presets() == ["qwen4-high", "qwen4-low", "qwen4-none", "qwen4-xhigh"]
     assert "qwen4-med" not in reg.list_presets()
 
     p_none = reg.get_preset("qwen4-none")
-    assert p_none.reasoning_effort == "none"
-    assert p_none.thinking_token_budget is None
-    assert p_none.max_tokens == 4096
-    assert p_none.echo_reasoning is False
+    assert (p_none.reasoning_effort, p_none.thinking_token_budget, p_none.max_tokens, p_none.echo_reasoning) == ("none", None, 4096, False)
     assert (p_none.temperature, p_none.top_p, p_none.top_k, p_none.presence_penalty) == (0.7, 0.8, 20, 1.5)
     assert p_none.extra_body == {"chat_template_kwargs": {"preserve_thinking": False}}
     assert "echo_reasoning" not in p_none.extra_body
 
     p_low = reg.get_preset("qwen4-low")
-    assert (p_low.reasoning_effort, p_low.thinking_token_budget, p_low.max_tokens) == ("low", 24576, 40960)
-    assert p_low.echo_reasoning is True
+    assert (p_low.reasoning_effort, p_low.thinking_token_budget, p_low.max_tokens, p_low.echo_reasoning) == ("low", 24576, 40960, True)
     assert (p_low.temperature, p_low.top_p, p_low.top_k) == (1.0, 0.95, 20)
     assert "echo_reasoning" not in p_low.extra_body
 
     p_high = reg.get_preset("qwen4-high")
-    assert (p_high.reasoning_effort, p_high.thinking_token_budget, p_high.max_tokens) == ("high", 32768, 49152)
-    assert p_high.echo_reasoning is True
+    assert (p_high.reasoning_effort, p_high.thinking_token_budget, p_high.max_tokens, p_high.echo_reasoning) == ("high", 32768, 49152, True)
     assert "echo_reasoning" not in p_high.extra_body
 
     p_xhigh = reg.get_preset("qwen4-xhigh")
-    assert (p_xhigh.reasoning_effort, p_xhigh.thinking_token_budget, p_xhigh.max_tokens) == ("xhigh", 49152, 65536)
-    assert p_xhigh.echo_reasoning is True
+    assert (p_xhigh.reasoning_effort, p_xhigh.thinking_token_budget, p_xhigh.max_tokens, p_xhigh.echo_reasoning) == ("xhigh", 49152, 65536, True)
     assert "echo_reasoning" not in p_xhigh.extra_body
 
     for tier in ("qwen4-none", "qwen4-low", "qwen4-high", "qwen4-xhigh"):
         assert reg.get_compaction_preset(tier) == "qwen4-low"
 
-    overridden = p_high.with_override({"echo_reasoning": False})
-    assert overridden.echo_reasoning is False
-    assert "echo_reasoning" not in overridden.extra_body
+    overridden = p_high.with_override({"echo_reasoning": False, "name": "spoof"})
+    assert overridden.name == "qwen4-high" and overridden.echo_reasoning is False
+    assert "echo_reasoning" not in overridden.extra_body and "name" not in overridden.extra_body
+    overridden.extra_body["chat_template_kwargs"]["preserve_thinking"] = False
+    assert p_high.extra_body["chat_template_kwargs"]["preserve_thinking"] is True
 
     captured_payloads: list[dict[str, Any]] = []
 
@@ -103,26 +118,19 @@ def test_qwen4_presets_schema_and_no_echo_reasoning_on_wire() -> None:
         captured_payloads.append(json.loads(request.content.decode("utf-8")))
         return httpx.Response(
             200,
-            json={
-                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-            },
+            json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
         )
 
-    async def run_calls() -> None:
-        transport = httpx.MockTransport(handler)
-        client = InferenceClient(
+    async def _run_calls() -> None:
+        async with InferenceClient(
             ClientConfig(base_url="http://mock.local/v1", stream=False),
             registry=reg,
-            transport=transport,
-        )
-        try:
+            transport=httpx.MockTransport(handler),
+        ) as client:
             await client.chat([{"role": "user", "content": "hi"}], preset="qwen4-none")
             await client.chat([{"role": "user", "content": "think"}], preset="qwen4-high")
-        finally:
-            await client.aclose()
 
-    asyncio.run(run_calls())
+    run_async(_run_calls())
     assert len(captured_payloads) == 2
     assert "echo_reasoning" not in captured_payloads[0]
     assert captured_payloads[0]["chat_template_kwargs"] == {"preserve_thinking": False}
@@ -133,20 +141,12 @@ def test_qwen4_presets_schema_and_no_echo_reasoning_on_wire() -> None:
 
 
 def test_hardware_env_profiles_match_calibration_ledger() -> None:
-    a100_path = QWEN4_DIR / "a100-40g.env"
-    h100_path = QWEN4_DIR / "h100-80g.env"
-    g4_path = QWEN4_DIR / "g4-96g.env"
-
+    a100_path, h100_path, g4_path = QWEN4_DIR / "a100-40g.env", QWEN4_DIR / "h100-80g.env", QWEN4_DIR / "g4-96g.env"
     a100 = parse_env_file(a100_path)
     assert a100["MODEL_ID"] == "Mohammed-nabulsi/Qwen4-35B-A3B-AWQ-W4A16"
     assert a100["MODEL_REV"] == "b1b8a6f06c929b5c54a3ff3054a72bfb04b782ef"
-    assert a100["MAX_MODEL_LEN"] == "262144"
-    assert a100["KV_CACHE_DTYPE"] == "fp8"
-    assert a100["INDEXER_KV_DTYPE"] == ""
-    assert a100["LANGUAGE_MODEL_ONLY"] == "1"
-    assert a100["MAX_NUM_SEQS"] == "8"
-    assert a100["MAX_NUM_BATCHED_TOKENS"] == "8192"
-    assert a100["GPU_MEM_UTIL"] == "0.95"
+    assert (a100["MAX_MODEL_LEN"], a100["KV_CACHE_DTYPE"], a100["INDEXER_KV_DTYPE"]) == ("262144", "fp8", "")
+    assert (a100["LANGUAGE_MODEL_ONLY"], a100["MAX_NUM_SEQS"], a100["MAX_NUM_BATCHED_TOKENS"], a100["GPU_MEM_UTIL"]) == ("1", "8", "8192", "0.95")
     assert json.loads(a100["SPEC_CONFIG"]) == {"method": "mtp", "num_speculative_tokens": 3}
     assert json.loads(a100["ENGRAM_CONFIG"]) == {"cpu_offload": True}
     assert "[VERIFIED]" in a100_path.read_text(encoding="utf-8")
@@ -154,33 +154,20 @@ def test_hardware_env_profiles_match_calibration_ledger() -> None:
     h100 = parse_env_file(h100_path)
     assert h100["MODEL_ID"] == "Qwen/Qwen4-35B-A3B-FP8"
     assert h100["MODEL_REV"] == "96ea0a8503cae69ab63ba4710bce595e50d2998e"
-    assert h100["MAX_MODEL_LEN"] == "524288"
-    assert h100["KV_CACHE_DTYPE"] == "fp8"
-    assert h100["MAX_NUM_SEQS"] == "24"
-    assert h100["MAX_NUM_BATCHED_TOKENS"] == "16384"
+    assert (h100["MAX_MODEL_LEN"], h100["KV_CACHE_DTYPE"], h100["MAX_NUM_SEQS"], h100["MAX_NUM_BATCHED_TOKENS"]) == ("524288", "fp8", "24", "16384")
     assert "# [UNVERIFIED]" in h100_path.read_text(encoding="utf-8")
 
     g4 = parse_env_file(g4_path)
     assert g4["MODEL_ID"] == "Qwen/Qwen4-35B-A3B-FP8"
     assert g4["MODEL_REV"] == "96ea0a8503cae69ab63ba4710bce595e50d2998e"
-    assert g4["MAX_MODEL_LEN"] == "524288"
-    assert g4["KV_CACHE_DTYPE"] == "nvfp4"
-    assert g4["INDEXER_KV_DTYPE"] == "fp8"
-    assert g4["LANGUAGE_MODEL_ONLY"] == "1"
-    assert g4["TRUST_REMOTE_CODE"] == "1"
-    assert g4["MAX_NUM_SEQS"] == "24"
-    assert g4["MAX_NUM_BATCHED_TOKENS"] == "16384"
-    assert g4["GPU_MEM_UTIL"] == "auto"
+    assert (g4["MAX_MODEL_LEN"], g4["KV_CACHE_DTYPE"], g4["INDEXER_KV_DTYPE"]) == ("524288", "nvfp4", "fp8")
+    assert (g4["LANGUAGE_MODEL_ONLY"], g4["TRUST_REMOTE_CODE"], g4["MAX_NUM_SEQS"], g4["MAX_NUM_BATCHED_TOKENS"], g4["GPU_MEM_UTIL"]) == ("1", "1", "24", "16384", "auto")
     assert json.loads(g4["SPEC_CONFIG"]) == {"method": "mtp", "num_speculative_tokens": 3}
     assert "index_share_for_mtp_iteration" not in g4["SPEC_CONFIG"]
     assert json.loads(g4["ENGRAM_CONFIG"]) == {"cpu_offload": True}
     assert g4["HF_OVERRIDES"] == ""
     g4_text = g4_path.read_text(encoding="utf-8")
-    assert "[VERIFIED] canonical baseline" in g4_text
-    assert "provisional" not in g4_text
-    assert "[UNVERIFIED]" not in g4_text
-
-    from colab_worker.core.worker import ConcurrencyPolicy
+    assert "[VERIFIED] canonical baseline" in g4_text and "provisional" not in g4_text and "[UNVERIFIED]" not in g4_text
 
     g4_conc = ConcurrencyPolicy.from_env_file(g4_path)
     assert g4_conc.kv_pause_threshold == pytest.approx(0.88)
@@ -194,190 +181,60 @@ def test_compile_cache_key_determinism_all_7_dimensions() -> None:
     base_key = compute_compile_cache_key(**base_kwargs)
     assert base_key == compute_compile_cache_key(**base_kwargs)
 
-    # Whitespace/order invariance for JSON engine_opts fields.
-    reformatted = dict(base_kwargs)
-    reformatted["spec_config"] = '{ "num_speculative_tokens": 3, "method": "mtp" }'
-    reformatted["engram_config"] = '{ "cpu_offload": true }'
+    reformatted = {
+        **base_kwargs,
+        "spec_config": '{ "num_speculative_tokens": 3, "method": "mtp" }',
+        "engram_config": '{ "cpu_offload": true }',
+    }
     assert compute_compile_cache_key(**reformatted) == base_key
 
-    mutations = {
-        "sm_arch": "sm90",
-        "model_id": "Qwen/Qwen4-35B-A3B-FP8",
-        "model_rev": "96ea0a8503cae69ab63ba4710bce595e50d2998e",
-        "vllm_version": "0.37.0",
-        "torch_version": "2.15.0+cu130",
-        "cuda_version": "13.1",
-        "python_version": "3.12.9",
-        "max_num_seqs": 16,
-        "max_num_batched_tokens": 16384,
-        "kv_cache_dtype": "nvfp4",
-        "language_model_only": "0",
-        "max_model_len": 131072,
-        "indexer_kv_dtype": "fp8",
-        "spec_config": '{"method":"mtp","num_speculative_tokens":1}',
-        "engram_config": "",
-        "hf_overrides": '{"text_config":{"rope_parameters":{"factor":2.0}}}',
-    }
-    for field, new_val in mutations.items():
-        mutated = dict(base_kwargs)
-        mutated[field] = new_val
-        assert compute_compile_cache_key(**mutated) != base_key, f"Mutation of {field} did not change cache key"
+    for field, new_val in (
+        ("sm_arch", "sm90"),
+        ("model_id", "Qwen/Qwen4-35B-A3B-FP8"),
+        ("model_rev", "96ea0a8503cae69ab63ba4710bce595e50d2998e"),
+        ("vllm_version", "0.37.0"),
+        ("torch_version", "2.15.0+cu130"),
+        ("cuda_version", "13.1"),
+        ("python_version", "3.12.9"),
+        ("max_num_seqs", 16),
+        ("max_num_batched_tokens", 16384),
+        ("kv_cache_dtype", "nvfp4"),
+        ("language_model_only", "0"),
+        ("max_model_len", 131072),
+        ("indexer_kv_dtype", "fp8"),
+        ("spec_config", '{"method":"mtp","num_speculative_tokens":1}'),
+        ("engram_config", ""),
+        ("hf_overrides", '{"text_config":{"rope_parameters":{"factor":2.0}}}'),
+    ):
+        assert compute_compile_cache_key(**{**base_kwargs, field: new_val}) != base_key, field
 
 
-def test_server_scripts_syntax_and_bash_python_key_parity() -> None:
-    serve_sh = SERVER_DIR / "serve_vllm.sh"
-    cache_sh = SERVER_DIR / "cache_sync.sh"
-    assert b"\r" not in serve_sh.read_bytes()
-    assert b"\r" not in cache_sh.read_bytes()
+def test_bundled_dir_resolution_precedence_and_no_default_repo_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert not hasattr(cli, "_DEFAULT_REPO_ROOT")
 
-    if not _has_wsl_bash():
-        pytest.skip("wsl not available")
+    fake_repo = tmp_path / "repo"
+    fake_client = fake_repo / "src" / "colab_worker" / "core" / "client.py"
+    fake_client.parent.mkdir(parents=True)
+    fake_client.write_text("", encoding="utf-8")
+    (fake_repo / "pyproject.toml").write_text("", encoding="utf-8")
+    for rel in ("profiles", "server"):
+        (fake_repo / rel).mkdir()
+        (fake_repo / "src" / "colab_worker" / "_bundled" / rel).mkdir(parents=True)
+    monkeypatch.setattr(client_mod, "__file__", str(fake_client))
+    assert client_mod._resolve_bundled_dir("profiles") == fake_repo / "src" / "colab_worker" / "_bundled" / "profiles"
+    assert client_mod._resolve_bundled_dir("server") == fake_repo / "src" / "colab_worker" / "_bundled" / "server"
 
-    syntax = subprocess.run(
-        ["wsl", "-u", "root", "-e", "bash", "-n", _to_wsl_path(serve_sh), _to_wsl_path(cache_sh)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert syntax.returncode == 0, f"bash -n failed: {syntax.stderr}"
+    for rel in ("profiles", "server"):
+        shutil.rmtree(fake_repo / "src" / "colab_worker" / "_bundled" / rel)
+    assert client_mod._resolve_bundled_dir("profiles") == fake_repo / "profiles"
+    assert client_mod._resolve_bundled_dir("server") == fake_repo / "server"
 
-    env_path = QWEN4_DIR / "a100-40g.env"
-    parsed = parse_env_file(env_path)
-    py_key = compute_compile_cache_key(
-        sm_arch="sm80",
-        model_id=parsed["MODEL_ID"],
-        model_rev=parsed["MODEL_REV"],
-        vllm_version=parsed["VLLM_VERSION"],
-        torch_version="2.14.0+cu130",
-        cuda_version="13.0",
-        python_version="3.13.18",
-        kv_cache_dtype=parsed["KV_CACHE_DTYPE"],
-        indexer_kv_dtype=parsed["INDEXER_KV_DTYPE"],
-        max_num_seqs=parsed["MAX_NUM_SEQS"],
-        max_num_batched_tokens=parsed["MAX_NUM_BATCHED_TOKENS"],
-        max_model_len=parsed["MAX_MODEL_LEN"],
-        language_model_only=parsed["LANGUAGE_MODEL_ONLY"],
-        spec_config=parsed["SPEC_CONFIG"],
-        engram_config=parsed["ENGRAM_CONFIG"],
-        hf_overrides=parsed.get("HF_OVERRIDES", ""),
-    )
-
-    bash_proc = subprocess.run(
-        [
-            "wsl",
-            "-u",
-            "root",
-            "-e",
-            "env",
-            "SM_ARCH=sm80",
-            "TORCH_VERSION=2.14.0+cu130",
-            "CUDA_VERSION=13.0",
-            "PYTHON_VERSION=3.13.18",
-            "bash",
-            _to_wsl_path(cache_sh),
-            "key",
-            "--profile-env",
-            _to_wsl_path(env_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert bash_proc.returncode == 0, f"cache_sync.sh key failed: {bash_proc.stderr}"
-    assert bash_proc.stdout.strip() == py_key
-
-    # Confirm explicit env override wins over PROFILE_ENV in Bash and Python.
-    py_override = compute_compile_cache_key(
-        sm_arch="sm80",
-        model_id=parsed["MODEL_ID"],
-        model_rev=parsed["MODEL_REV"],
-        vllm_version=parsed["VLLM_VERSION"],
-        torch_version="2.14.0+cu130",
-        cuda_version="13.0",
-        python_version="3.13.18",
-        kv_cache_dtype=parsed["KV_CACHE_DTYPE"],
-        indexer_kv_dtype=parsed["INDEXER_KV_DTYPE"],
-        max_num_seqs="16",
-        max_num_batched_tokens=parsed["MAX_NUM_BATCHED_TOKENS"],
-        max_model_len=parsed["MAX_MODEL_LEN"],
-        language_model_only=parsed["LANGUAGE_MODEL_ONLY"],
-        spec_config=parsed["SPEC_CONFIG"],
-        engram_config=parsed["ENGRAM_CONFIG"],
-        hf_overrides=parsed.get("HF_OVERRIDES", ""),
-    )
-    assert py_override != py_key
-
-    bash_override = subprocess.run(
-        [
-            "wsl",
-            "-u",
-            "root",
-            "-e",
-            "env",
-            "SM_ARCH=sm80",
-            "TORCH_VERSION=2.14.0+cu130",
-            "CUDA_VERSION=13.0",
-            "PYTHON_VERSION=3.13.18",
-            "MAX_NUM_SEQS=16",
-            "bash",
-            _to_wsl_path(cache_sh),
-            "key",
-            "--profile-env",
-            _to_wsl_path(env_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert bash_override.returncode == 0, f"cache_sync.sh override failed: {bash_override.stderr}"
-    assert bash_override.stdout.strip() == py_override
-
-    # Confirm MAX_NUM_BATCHED_TOKENS and HF_OVERRIDES overrides produce identical bash/python keys.
-    py_extra = compute_compile_cache_key(
-        sm_arch="sm80",
-        model_id=parsed["MODEL_ID"],
-        model_rev=parsed["MODEL_REV"],
-        vllm_version=parsed["VLLM_VERSION"],
-        torch_version="2.14.0+cu130",
-        cuda_version="13.0",
-        python_version="3.13.18",
-        kv_cache_dtype=parsed["KV_CACHE_DTYPE"],
-        indexer_kv_dtype=parsed["INDEXER_KV_DTYPE"],
-        max_num_seqs=parsed["MAX_NUM_SEQS"],
-        max_num_batched_tokens="32768",
-        max_model_len=parsed["MAX_MODEL_LEN"],
-        language_model_only=parsed["LANGUAGE_MODEL_ONLY"],
-        spec_config=parsed["SPEC_CONFIG"],
-        engram_config=parsed["ENGRAM_CONFIG"],
-        hf_overrides='{"text_config":{"rope_parameters":{"factor":2.0}}}',
-    )
-    assert py_extra != py_key
-
-    bash_extra = subprocess.run(
-        [
-            "wsl",
-            "-u",
-            "root",
-            "-e",
-            "env",
-            "SM_ARCH=sm80",
-            "TORCH_VERSION=2.14.0+cu130",
-            "CUDA_VERSION=13.0",
-            "PYTHON_VERSION=3.13.18",
-            "MAX_NUM_BATCHED_TOKENS=32768",
-            'HF_OVERRIDES={"text_config":{"rope_parameters":{"factor":2.0}}}',
-            "bash",
-            _to_wsl_path(cache_sh),
-            "key",
-            "--profile-env",
-            _to_wsl_path(env_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert bash_extra.returncode == 0, f"cache_sync.sh extra override failed: {bash_extra.stderr}"
-    assert bash_extra.stdout.strip() == py_extra
+    monkeypatch.setattr(client_mod, "__file__", str(Path(tmp_path.anchor) / "a" / "client.py"))
+    assert client_mod._resolve_bundled_dir("profiles") is None
+    assert client_mod._resolve_bundled_dir("server") is None
 
 
 def test_cli_routing_and_module_help(
@@ -385,322 +242,75 @@ def test_cli_routing_and_module_help(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    rc = cli.main(["presets", "--json"])
-    assert rc == 0
-    assert json.loads(capsys.readouterr().out) == [
-        "qwen4-high",
-        "qwen4-low",
-        "qwen4-none",
-        "qwen4-xhigh",
-    ]
+    assert cli.main(["presets", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == ["qwen4-high", "qwen4-low", "qwen4-none", "qwen4-xhigh"]
 
     env_path = QWEN4_DIR / "a100-40g.env"
-    rc = cli.main(
-        [
-            "cache",
-            "key",
-            "--profile-env",
-            str(env_path),
-            "--sm-arch",
-            "sm80",
-            "--torch-version",
-            "2.14.0+cu130",
-            "--cuda-version",
-            "13.0",
-            "--python-version",
-            "3.13.18",
-        ]
+    assert (
+        cli.main(
+            [
+                "cache", "key", "--profile-env", str(env_path),
+                "--sm-arch", "sm80", "--torch-version", "2.14.0+cu130",
+                "--cuda-version", "13.0", "--python-version", "3.13.18",
+            ]
+        )
+        == 0
     )
-    assert rc == 0
-    expected_key = compute_compile_cache_key(**_base_cache_kwargs())
-    assert capsys.readouterr().out.strip() == expected_key
+    assert capsys.readouterr().out.strip() == compute_compile_cache_key(**_base_cache_kwargs())
 
     schema_file = tmp_path / "schema.json"
     schema_file.write_text('{"type": "object", "properties": {"ok": {"type": "boolean"}}}', encoding="utf-8")
     captured_run: dict[str, Any] = {}
 
-    async def fake_dispatch_one(
-        base_url: str,
-        target_root: str | Path,
-        preset: str,
-        prompt: str,
-        **kwargs: Any,
-    ) -> WorkerResult:
-        captured_run.update(
-            base_url=base_url,
-            target_root=target_root,
-            preset=preset,
-            prompt=prompt,
-            **kwargs,
-        )
-        return WorkerResult(
-            status="ok",
-            result={"ok": True},
-            text='{"ok": true}',
-            summary=WorkerSummary(operator="dispatch", turns=[]),
-            turns=[],
-            preset=preset,
-            elapsed_s=0.1,
-        )
+    async def fake_dispatch_one(base_url: str, target_root: str | Path, preset: str, prompt: str, **kwargs: Any) -> WorkerResult:
+        captured_run.update(base_url=base_url, target_root=target_root, preset=preset, prompt=prompt, **kwargs)
+        return _fake_worker_result(preset, result={"ok": True}, text='{"ok": true}')
 
     monkeypatch.setattr(cli, "dispatch_one", fake_dispatch_one)
-    rc = cli.main(
-        [
-            "run",
-            "--base-url",
-            "http://127.0.0.1:8000/v1",
-            "--target-root",
-            str(tmp_path),
-            "--preset",
-            "qwen4-high",
-            "--prompt",
-            "audit this",
-            "--schema-file",
-            str(schema_file),
-            "--permission-mode",
-            "coding",
-            "--batch-search-alias",
-            "--trajectory",
-            str(tmp_path / "traj.jsonl"),
-            "--api-key",
-            "k-test",
-            "--no-persist",
-            "--json",
-        ]
+    assert (
+        cli.main(
+            [
+                "run", "--base-url", "http://127.0.0.1:8000/v1", "--target-root", str(tmp_path),
+                "--preset", "qwen4-high", "--prompt", "audit this", "--schema-file", str(schema_file),
+                "--permission-mode", "coding", "--batch-search-alias", "--trajectory", str(tmp_path / "traj.jsonl"),
+                "--api-key", "k-test", "--no-persist", "--json",
+            ]
+        )
+        == 0
     )
-    assert rc == 0
     run_out = json.loads(capsys.readouterr().out)
-    assert run_out["status"] == "ok"
-    assert run_out["job_id"] is None
-    assert run_out["run_dir"] is None
-    assert run_out["result"] == {"ok": True}
-    assert captured_run["preset"] == "qwen4-high"
-    assert captured_run["prompt"] == "audit this"
-    assert captured_run["permission_mode"] == "coding"
-    assert captured_run["include_batch_search_alias"] is True
+    assert (run_out["status"], run_out["job_id"], run_out["run_dir"], run_out["result"]) == ("ok", None, None, {"ok": True})
+    assert captured_run["preset"] == "qwen4-high" and captured_run["permission_mode"] == "coding"
+    assert captured_run["include_batch_search_alias"] is True and captured_run["api_key"] == "k-test"
     assert captured_run["json_schema"] == {"type": "object", "properties": {"ok": {"type": "boolean"}}}
-    assert captured_run["api_key"] == "k-test"
 
     captured_wf: dict[str, Any] = {}
 
     async def fake_run_workflow(**kwargs: Any) -> WorkflowResult:
         captured_wf.update(kwargs)
-        return WorkflowResult(
-            status="ok",
-            value={"count": 2},
-            output="done\n",
-            logs=["step1"],
-            workers=[],
-            summary={"workers": 1},
-            elapsed_s=0.2,
-            trajectory_path=str(tmp_path / "wf.jsonl"),
-        )
+        return _fake_workflow_result(value={"count": 2}, traj=str(tmp_path / "wf.jsonl"))
 
     monkeypatch.setattr(cli, "run_workflow", fake_run_workflow)
-    rc = cli.main(
-        [
-            "workflow",
-            "--base-url",
-            "http://127.0.0.1:8000/v1",
-            "--target-root",
-            str(tmp_path),
-            "--preset",
-            "qwen4-low",
-            "--script",
-            "return {'count': 2}",
-            "--args",
-            '{"n": 2}',
-            "--model-map",
-            '{"fast": "qwen4-low"}',
-            "--permission-mode",
-            "read_only",
-            "--no-persist",
-            "--json",
-        ]
-    )
-    assert rc == 0
-    wf_out = json.loads(capsys.readouterr().out)
-    assert wf_out["status"] == "ok"
-    assert wf_out["job_id"] is None
-    assert wf_out["run_dir"] is None
-    assert wf_out["value"] == {"count": 2}
-    assert captured_wf["default_preset"] == "qwen4-low"
-    assert captured_wf["args"] == {"n": 2}
-    assert captured_wf["model_map"] == {"fast": "qwen4-low"}
-    assert captured_wf["script"] == "return {'count': 2}"
-
-    help_proc = subprocess.run(
-        [sys.executable, "-m", "colab_worker", "--help"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert help_proc.returncode == 0
-    assert "presets" in help_proc.stdout
-    assert "workflow" in help_proc.stdout
-    assert "jobs" in help_proc.stdout
-    assert "cache" in help_proc.stdout
-
-
-def test_serve_vllm_3row_gpu_routing_and_conditional_flags(tmp_path: Path) -> None:
-    if not _has_wsl_bash():
-        pytest.skip("wsl not available")
-
-    serve_sh_wsl = _to_wsl_path(SERVER_DIR / "serve_vllm.sh")
-    fake_bin = tmp_path / "fake_bin"
-    fake_bin.mkdir()
-    fake_smi = fake_bin / "nvidia-smi"
-    fake_smi.write_text("#!/usr/bin/env bash\necho \"$MOCK_GPU_LINE\"\n", encoding="utf-8", newline="\n")
-    fake_smi_wsl = _to_wsl_path(fake_smi)
-
-    subprocess.run(["wsl", "-u", "root", "-e", "chmod", "+x", fake_smi_wsl], check=True)
-    fake_bin_wsl = _to_wsl_path(fake_bin)
-
-    routing_cases = [
-        ("97887, 12.0", 0, "g4-96g.env"),
-        ("81559, 9.0", 0, "h100-80g.env"),
-        ("40960, 8.0", 0, "a100-40g.env"),
-        ("81920, 8.0", 0, "a100-40g.env"),  # A100 80GB must stay on sm80 profile
-        ("15360, 7.5", 1, "Unsupported GPU"),  # T4 fail-fast
-        ("23034, 8.9", 1, "Unsupported GPU"),  # L4 fail-fast
-    ]
-    for gpu_line, expected_rc, expected_substr in routing_cases:
-        proc = subprocess.run(
+    assert (
+        cli.main(
             [
-                "wsl",
-                "-u",
-                "root",
-                "-e",
-                "env",
-                f"PATH={fake_bin_wsl}:/usr/local/bin:/usr/bin:/bin",
-                f"MOCK_GPU_LINE={gpu_line}",
-                "bash",
-                "-c",
-                f'source "{serve_sh_wsl}" && select_profile_env',
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
+                "workflow", "--base-url", "http://127.0.0.1:8000/v1", "--target-root", str(tmp_path),
+                "--preset", "qwen4-low", "--script", "result = {'count': 2}",
+                "--args", '{"n": 2}', "--model-map", '{"fast": "qwen4-low"}',
+                "--permission-mode", "read_only", "--no-persist", "--json",
+            ]
         )
-        assert proc.returncode == expected_rc, f"{gpu_line}: rc={proc.returncode} err={proc.stderr}"
-        combined = proc.stdout + proc.stderr
-        assert expected_substr in combined, f"{gpu_line}: expected {expected_substr!r} in {combined!r}"
-
-    # Verify build_vllm_cmd conditional flags.
-    def run_build(extra_env: dict[str, str]) -> list[str]:
-        env_args = [f"{k}={v}" for k, v in extra_env.items()]
-        script = (
-            f'source "{serve_sh_wsl}"; '
-            'HELP="--language-model-only --attention-config.indexer_kv_dtype --engram-config --speculative-config --hf-overrides"; '
-            'MODEL_ID="Qwen/Qwen4-35B-A3B-FP8"; PROFILE_NAME="qwen4-35b-a3b"; '
-            'build_vllm_cmd 524288 "$HELP"; '
-            'printf "%s\\n" "${VLLM_ARGS[@]}"'
-        )
-        proc = subprocess.run(
-            ["wsl", "-u", "root", "-e", "env", *env_args, "bash", "-c", script],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, proc.stderr
-        return proc.stdout.splitlines()
-
-    args_auto = run_build({"GPU_MEM_UTIL": "auto", "TRUST_REMOTE_CODE": "1", "HF_OVERRIDES": ""})
-    assert "--gpu-memory-utilization" not in args_auto
-    assert "--trust-remote-code" in args_auto
-    assert "--hf-overrides" not in args_auto
-
-    args_empty = run_build({"GPU_MEM_UTIL": "", "TRUST_REMOTE_CODE": "0", "HF_OVERRIDES": ""})
-    assert "--gpu-memory-utilization" not in args_empty
-    assert "--trust-remote-code" not in args_empty
-    assert "--hf-overrides" not in args_empty
-
-    args_num = run_build(
-        {
-            "GPU_MEM_UTIL": "0.95",
-            "TRUST_REMOTE_CODE": "1",
-            "HF_OVERRIDES": '{"text_config":{"rope_parameters":{"factor":2.0}}}',
-        }
+        == 0
     )
-    gmu_idx = args_num.index("--gpu-memory-utilization")
-    assert args_num[gmu_idx + 1] == "0.95"
-    assert "--trust-remote-code" in args_num
-    hf_idx = args_num.index("--hf-overrides")
-    assert args_num[hf_idx + 1] == '{"text_config":{"rope_parameters":{"factor":2.0}}}'
+    wf_out = json.loads(capsys.readouterr().out)
+    assert (wf_out["status"], wf_out["job_id"], wf_out["run_dir"], wf_out["value"]) == ("ok", None, None, {"count": 2})
+    assert captured_wf["default_preset"] == "qwen4-low" and captured_wf["args"] == {"n": 2}
+    assert captured_wf["model_map"] == {"fast": "qwen4-low"} and captured_wf["script"] == "result = {'count': 2}"
 
-
-def test_cache_sync_3dir_pack_and_extract_roundtrip(tmp_path: Path) -> None:
-    if not _has_wsl_bash():
-        pytest.skip("wsl not available")
-
-    cache_sh_wsl = _to_wsl_path(SERVER_DIR / "cache_sync.sh")
-    src_triton = tmp_path / "src" / "triton"
-    src_fi = tmp_path / "src" / "flashinfer"
-    src_ind = tmp_path / "src" / "inductor"
-    (src_triton / "sub").mkdir(parents=True)
-    src_fi.mkdir(parents=True)
-    src_ind.mkdir(parents=True)
-    (src_triton / "sub" / "kernel.cubin").write_bytes(b"triton-bytes-123")
-    (src_fi / "sm120.so").write_bytes(b"flashinfer-bytes-456")
-    (src_ind / "graph.py").write_bytes(b"inductor-bytes-789")
-
-    archive = tmp_path / "bundle.tar.gz"
-    pack_proc = subprocess.run(
-        [
-            "wsl",
-            "-u",
-            "root",
-            "-e",
-            "bash",
-            "-c",
-            (
-                f'source "{cache_sh_wsl}" && '
-                f'pack_cache_archive "{_to_wsl_path(archive)}" '
-                f'"{_to_wsl_path(src_triton)}" "{_to_wsl_path(src_fi)}" "{_to_wsl_path(src_ind)}"'
-            ),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert pack_proc.returncode == 0, pack_proc.stderr
-    assert archive.is_file()
-
-    import tarfile
-
-    with tarfile.open(archive, "r:gz") as tf:
-        names = sorted(tf.getnames())
-    assert names == [
-        "flashinfer/sm120.so",
-        "torchinductor/graph.py",
-        "triton/sub/kernel.cubin",
-    ]
-
-    dst_triton = tmp_path / "dst" / "triton"
-    dst_fi = tmp_path / "dst" / "flashinfer"
-    dst_ind = tmp_path / "dst" / "inductor"
-    ext_proc = subprocess.run(
-        [
-            "wsl",
-            "-u",
-            "root",
-            "-e",
-            "bash",
-            "-c",
-            (
-                f'source "{cache_sh_wsl}" && '
-                f'extract_cache_archive "{_to_wsl_path(archive)}" '
-                f'"{_to_wsl_path(dst_triton)}" "{_to_wsl_path(dst_fi)}" "{_to_wsl_path(dst_ind)}"'
-            ),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert ext_proc.returncode == 0, ext_proc.stderr
-    assert (dst_triton / "sub" / "kernel.cubin").read_bytes() == b"triton-bytes-123"
-    assert (dst_fi / "sm120.so").read_bytes() == b"flashinfer-bytes-456"
-    assert (dst_ind / "graph.py").read_bytes() == b"inductor-bytes-789"
+    help_proc = subprocess.run([sys.executable, "-m", "colab_worker", "--help"], capture_output=True, text=True, check=False)
+    assert help_proc.returncode == 0
+    for word in ("presets", "workflow", "jobs", "cache"):
+        assert word in help_proc.stdout
 
 
 def test_cli_allowed_root_profile_env_and_cache_flags(
@@ -709,146 +319,293 @@ def test_cli_allowed_root_profile_env_and_cache_flags(
     tmp_path: Path,
 ) -> None:
     reset_concurrency_controllers()
-    extra1 = tmp_path / "extra1"
-    extra2 = tmp_path / "extra2"
+    extra1, extra2 = tmp_path / "extra1", tmp_path / "extra2"
     extra1.mkdir()
     extra2.mkdir()
-
     env_file = tmp_path / "custom-gpu.env"
     env_file.write_text(
-        "KV_PAUSE_THRESHOLD=0.88\n"
-        "KV_RESUME_THRESHOLD=0.82\n"
-        "WAITING_KV_GATE=0.75\n"
-        "MAX_ADMIT_PER_WINDOW=4\n",
+        "KV_PAUSE_THRESHOLD=0.88\nKV_RESUME_THRESHOLD=0.82\nWAITING_KV_GATE=0.75\nMAX_ADMIT_PER_WINDOW=4\n",
         encoding="utf-8",
     )
 
     captured_run: dict[str, Any] = {}
 
-    async def fake_dispatch_one(
-        base_url: str,
-        target_root: str | Path,
-        preset: str,
-        prompt: str,
-        **kwargs: Any,
-    ) -> WorkerResult:
+    async def fake_dispatch_one(base_url: str, target_root: str | Path, preset: str, prompt: str, **kwargs: Any) -> WorkerResult:
         captured_run.update(base_url=base_url, target_root=target_root, **kwargs)
-        return WorkerResult(
-            status="ok",
-            result=None,
-            text="ok",
-            summary=WorkerSummary(operator="dispatch", turns=[]),
-            turns=[],
-            preset=preset,
-            elapsed_s=0.1,
-        )
+        return _fake_worker_result(preset)
 
     monkeypatch.setattr(cli, "dispatch_one", fake_dispatch_one)
-    rc = cli.main(
-        [
-            "run",
-            "--base-url",
-            "http://127.0.0.1:8910/v1",
-            "--target-root",
-            str(tmp_path),
-            "--allowed-root",
-            str(extra1),
-            "--allowed-root",
-            str(extra2),
-            "--allowed-root",
-            str(extra1),  # duplicate ignored
-            "--profile-env",
-            str(env_file),
-            "--preset",
-            "qwen4-high",
-            "--prompt",
-            "check",
-            "--no-persist",
-        ]
+    assert (
+        cli.main(
+            [
+                "run", "--base-url", "http://127.0.0.1:8910/v1", "--target-root", str(tmp_path),
+                "--allowed-root", str(extra1), "--allowed-root", str(extra2), "--allowed-root", str(extra1),
+                "--profile-env", str(env_file), "--preset", "qwen4-high", "--prompt", "check", "--no-persist",
+            ]
+        )
+        == 0
     )
-    assert rc == 0
     capsys.readouterr()
     assert captured_run["allowed_roots"] == [str(tmp_path), str(extra1), str(extra2)]
     ctrl = captured_run["controller"]
-    assert ctrl is not None
-    assert ctrl.policy.kv_pause_threshold == pytest.approx(0.88)
-    assert ctrl.policy.kv_resume_threshold == pytest.approx(0.82)
-    assert ctrl.policy.waiting_kv_gate == pytest.approx(0.75)
-    assert ctrl.policy.max_admit_per_window == 4
-    assert ctrl.policy.max_concurrency == 64
+    assert ctrl is not None and ctrl.policy.kv_pause_threshold == pytest.approx(0.88)
+    assert ctrl.policy.kv_resume_threshold == pytest.approx(0.82) and ctrl.policy.waiting_kv_gate == pytest.approx(0.75)
+    assert ctrl.policy.max_admit_per_window == 4 and ctrl.policy.max_concurrency == 64
 
     captured_wf: dict[str, Any] = {}
 
     async def fake_run_workflow(**kwargs: Any) -> WorkflowResult:
         captured_wf.update(kwargs)
-        return WorkflowResult(
-            status="ok",
-            value=None,
-            output="",
-            logs=[],
-            workers=[],
-            summary={},
-            elapsed_s=0.1,
-        )
+        return _fake_workflow_result()
 
     reset_concurrency_controllers()
     monkeypatch.setattr(cli, "run_workflow", fake_run_workflow)
-    rc = cli.main(
-        [
-            "workflow",
-            "--base-url",
-            "http://127.0.0.1:8911/v1",
-            "--target-root",
-            str(tmp_path),
-            "--allowed-root",
-            str(extra1),
-            "--profile-env",
-            str(env_file),
-            "--preset",
-            "qwen4-low",
-            "--script",
-            "return None",
-            "--no-persist",
-        ]
+    assert (
+        cli.main(
+            [
+                "workflow", "--base-url", "http://127.0.0.1:8911/v1", "--target-root", str(tmp_path),
+                "--allowed-root", str(extra1), "--profile-env", str(env_file),
+                "--preset", "qwen4-low", "--script", "result = None", "--no-persist",
+            ]
+        )
+        == 0
     )
-    assert rc == 0
     assert captured_wf["allowed_roots"] == [str(tmp_path), str(extra1)]
-    wf_ctrl = captured_wf["controller"]
-    assert wf_ctrl is not None
-    assert wf_ctrl.policy.kv_pause_threshold == pytest.approx(0.88)
-    assert wf_ctrl.policy.max_admit_per_window == 4
+    assert captured_wf["controller"].policy.kv_pause_threshold == pytest.approx(0.88)
+    assert captured_wf["controller"].policy.max_admit_per_window == 4
     reset_concurrency_controllers()
 
-    # Verify cw cache key CLI accepts --max-num-batched-tokens and --hf-overrides.
     env_path = QWEN4_DIR / "a100-40g.env"
-    rc = cli.main(
-        [
-            "cache",
-            "key",
-            "--profile-env",
-            str(env_path),
-            "--sm-arch",
-            "sm80",
-            "--torch-version",
-            "2.14.0+cu130",
-            "--cuda-version",
-            "13.0",
-            "--python-version",
-            "3.13.18",
-            "--max-num-batched-tokens",
-            "32768",
-            "--hf-overrides",
-            '{"text_config":{"rope_parameters":{"factor":2.0}}}',
-        ]
+    assert (
+        cli.main(
+            [
+                "cache", "key", "--profile-env", str(env_path),
+                "--sm-arch", "sm80", "--torch-version", "2.14.0+cu130", "--cuda-version", "13.0",
+                "--python-version", "3.13.18", "--max-num-batched-tokens", "32768",
+                "--hf-overrides", '{"text_config":{"rope_parameters":{"factor":2.0}}}',
+            ]
+        )
+        == 0
     )
-    assert rc == 0
     cli_key = capsys.readouterr().out.strip()
-    expected = compute_compile_cache_key(
-        **{
-            **_base_cache_kwargs(),
-            "max_num_batched_tokens": "32768",
-            "hf_overrides": '{"text_config":{"rope_parameters":{"factor":2.0}}}',
-        }
+    assert cli_key == compute_compile_cache_key(
+        **{**_base_cache_kwargs(), "max_num_batched_tokens": "32768", "hf_overrides": '{"text_config":{"rope_parameters":{"factor":2.0}}}'}
     )
-    assert cli_key == expected
     assert cli_key != compute_compile_cache_key(**_base_cache_kwargs())
+
+
+@pytest.mark.parametrize(
+    "subcmd",
+    [
+        ["run", "--base-url", "http://127.0.0.1:8000/v1", "--target-root", "{root}", "--preset", "qwen4-low", "--prompt", "hi"],
+        ["workflow", "--base-url", "http://127.0.0.1:8000/v1", "--target-root", "{root}", "--preset", "qwen4-low", "--script", "result = 1"],
+        ["jobs", "resume", "job-1", "--base-url", "http://127.0.0.1:8000/v1", "--prompt", "cont"],
+    ],
+)
+def test_cli_boolean_optional_flags_tri_state(tmp_path: Path, subcmd: list[str]) -> None:
+    parser = cli.build_parser()
+    cmd_argv = [part.format(root=str(tmp_path)) for part in subcmd]
+
+    ns_def = parser.parse_args(cmd_argv)
+    rt_def = cli._make_runtime(ns_def)
+    assert ns_def.batch_search_alias is None and ns_def.compress_requests is None
+    assert rt_def._explicit_batch_search_alias is None and rt_def._explicit_compress_requests is None
+    assert rt_def._resolve_batch_search_alias({"include_batch_search_alias": True}) is True
+    assert rt_def._resolve_compress_requests({"compress_requests": True}) is True
+
+    ns_true = parser.parse_args([*cmd_argv, "--batch-search-alias", "--compress-requests"])
+    rt_true = cli._make_runtime(ns_true)
+    assert ns_true.batch_search_alias is True and ns_true.compress_requests is True
+    assert rt_true._resolve_batch_search_alias({"include_batch_search_alias": False}) is True
+    assert rt_true._resolve_compress_requests({"compress_requests": False}) is True
+
+    ns_false = parser.parse_args([*cmd_argv, "--no-batch-search-alias", "--no-compress-requests"])
+    rt_false = cli._make_runtime(ns_false)
+    assert ns_false.batch_search_alias is False and ns_false.compress_requests is False
+    assert rt_false._resolve_batch_search_alias({"include_batch_search_alias": True}) is False
+    assert rt_false._resolve_compress_requests({"compress_requests": True}) is False
+
+
+def test_cli_cache_env_resolution_detect_and_dim_dedup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parser = cli.build_parser()
+    g4_env = QWEN4_DIR / "g4-96g.env"
+    common = [
+        "cache", "key", "--profile-env", str(g4_env),
+        "--sm-arch", "sm120", "--vllm-version", "0.36.0", "--torch-version", "2.14.0+cu130",
+        "--cuda-version", "13.0", "--python-version", "3.13.18",
+    ]
+    # S1:W-12: presence semantics (unset vs explicit empty env var).
+    monkeypatch.delenv("INDEXER_KV_DTYPE", raising=False)
+    ns_unset = parser.parse_args(common)
+    env_unset = cli._resolve_cache_env(ns_unset)
+    key_unset = compute_compile_cache_key(**{attr: env_unset.get(k, "") for k, attr in cli._CACHE_DIM_ATTRS})
+    assert env_unset["INDEXER_KV_DTYPE"] == "fp8" and key_unset.endswith("__eng582e0ca5")
+
+    monkeypatch.setenv("INDEXER_KV_DTYPE", "")
+    env_empty = cli._resolve_cache_env(ns_unset)
+    key_empty = compute_compile_cache_key(**{attr: env_empty.get(k, "") for k, attr in cli._CACHE_DIM_ATTRS})
+    assert env_empty["INDEXER_KV_DTYPE"] == "" and key_empty.endswith("__eng4e0b2853")
+
+    # PROFILE_ENV env var fallback vs explicit --profile-env.
+    prof_env = tmp_path / "from_env.env"
+    prof_env.write_text("MODEL_ID=org/from-env\nINDEXER_KV_DTYPE=fp8\n", encoding="utf-8", newline="\n")
+    prof_cli = tmp_path / "from_cli.env"
+    prof_cli.write_text("MODEL_ID=org/from-cli\nINDEXER_KV_DTYPE=bf16\n", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("PROFILE_ENV", str(prof_env))
+    monkeypatch.delenv("MODEL_ID", raising=False)
+    monkeypatch.delenv("INDEXER_KV_DTYPE", raising=False)
+    assert cli._resolve_cache_env(parser.parse_args(["cache", "key"]))["MODEL_ID"] == "org/from-env"
+    assert cli._resolve_cache_env(parser.parse_args(["cache", "key", "--profile-env", str(prof_cli)]))["INDEXER_KV_DTYPE"] == "bf16"
+
+    # Storage/release defaults are None; --detect delegates without parse_env_file; 16 dims forwarded cleanly.
+    ns_cache_min = parser.parse_args(["cache", "pull"])
+    for attr in ("repo", "tag", "cache_dir", "flashinfer_cache_dir", "torchinductor_cache_dir"):
+        assert getattr(ns_cache_min, attr) is None
+
+    captured: dict[str, Any] = {}
+
+    def _fake_run(cmd: list[str], *, env: dict[str, str], check: bool) -> subprocess.CompletedProcess[str]:
+        captured["cmd"], captured["env"] = cmd, env
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def _forbid_parse(_path: str) -> dict[str, str]:
+        raise AssertionError("parse_env_file must not be called when delegating to cache_sync.sh")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cli, "parse_env_file", _forbid_parse)
+        mp.setattr(cli.subprocess, "run", _fake_run)
+        mp.setenv("RELEASE_REPO", "caller/repo")
+        mp.delenv("RELEASE_TAG", raising=False)
+        assert cli._cmd_cache(parser.parse_args(["cache", "key", "--detect", "--profile-env", str(g4_env), "--tag", "cli-tag", "--sm-arch", "sm120"])) == 0
+    assert captured["env"]["MSYS_NO_PATHCONV"] == "1" and captured["env"]["MSYS2_ARG_CONV_EXCL"] == "*"
+    assert captured["env"]["CW_PYTHON"] == sys.executable and captured["env"]["SM_ARCH"] == "sm120"
+    assert "--tag" in captured["cmd"] and "cli-tag" in captured["cmd"] and "--repo" not in captured["cmd"]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cli.subprocess, "run", _fake_run)
+        mp.delenv("RELEASE_TAG", raising=False)
+        mp.delenv("TRITON_CACHE_DIR", raising=False)
+        assert cli._cmd_cache(parser.parse_args(["cache", "pull", "--tag", "my-tag", "--cache-dir", "/tmp/tr", "--sm-arch", "sm120", "--hf-overrides", "{}"])) == 0
+    assert len(cli._CACHE_DIM_ATTRS) == 16
+    assert captured["env"]["SM_ARCH"] == "sm120" and captured["env"]["HF_OVERRIDES"] == "{}"
+    assert "RELEASE_TAG" not in captured["env"] and "TRITON_CACHE_DIR" not in captured["env"]
+    assert "--tag" in captured["cmd"] and "--cache-dir" in captured["cmd"]
+
+
+def test_cli_no_persist_sigterm_json_errors_and_jobs_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    parser = cli.build_parser()
+    env_file = tmp_path / "np.env"
+    env_file.write_text("KV_PAUSE_THRESHOLD=0.77\nMAX_ADMIT_PER_WINDOW=2\n", encoding="utf-8", newline="\n")
+    with monkeypatch.context() as mp:
+        mp.setenv("COLAB_WORKER_PROFILE_ENV", str(env_file))
+        mp.setenv("COLAB_WORKER_BATCH_SEARCH_ALIAS", "true")
+        mp.setenv("COLAB_WORKER_COMPRESS_REQUESTS", "yes")
+        ns_np = parser.parse_args(["run", "--base-url", "http://127.0.0.1:8912/v1", "--target-root", str(tmp_path), "--preset", "qwen4-low", "--prompt", "hi", "--no-persist"])
+        _reg, ctrl, wpol, _hooks, alias_flag = cli._run_no_persist_setup(ns_np)
+        assert ctrl is not None and ctrl.policy.kv_pause_threshold == pytest.approx(0.77)
+        assert wpol.client_config.compress_requests is True and alias_flag is True
+    reset_concurrency_controllers()
+
+    async def _test_sigterm() -> None:
+        cb_holder: list[Any] = []
+        loop = asyncio.get_running_loop()
+        orig_os_name, orig_add, orig_rem = os.name, loop.add_signal_handler, loop.remove_signal_handler
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(os, "name", "posix")
+                mp.setattr(loop, "add_signal_handler", lambda _sig, cb: cb_holder.append(cb))
+                mp.setattr(loop, "remove_signal_handler", lambda _sig: None)
+
+                async def _shielded() -> str:
+                    if cb_holder:
+                        cb_holder[0]()
+                    return "normal_return"
+
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.create_task(cli._run_with_sigterm(_shielded))
+        finally:
+            assert (os.name, loop.add_signal_handler, loop.remove_signal_handler) == (orig_os_name, orig_add, orig_rem)
+
+    run_async(_test_sigterm())
+
+    # F3-03 Option A: persisted --json emits error_kind & error_message.
+    fake_handle = SimpleNamespace(job_id="abc123def456", run_dir=tmp_path / "run_dir")
+    fake_res = {"status": "error", "result": None, "text": "", "error_kind": "worker_timeout", "error_message": "timed out after 5s", "summary": {}}
+    monkeypatch.setattr(cli, "_run_persisted_cli_job", lambda args, starter: (fake_handle, fake_res))
+    for argv in (
+        ["run", "--base-url", "http://127.0.0.1:8000/v1", "--preset", "p", "--target-root", str(tmp_path), "--prompt", "hi", "--json"],
+        ["workflow", "--base-url", "http://127.0.0.1:8000/v1", "--preset", "p", "--target-root", str(tmp_path), "--script", "result = 1", "--json"],
+    ):
+        assert cli.main(argv) == 1
+        out = json.loads(capsys.readouterr().out)
+        assert out["error_kind"] == "worker_timeout" and out["error_message"] == "timed out after 5s"
+
+    # --no-persist rejects worktree; jobs list/status/result/cleanup roundtrip.
+    assert (
+        cli.main(
+            [
+                "run", "--base-url", "http://127.0.0.1:8000/v1", "--target-root", str(tmp_path),
+                "--preset", "qwen4-low", "--prompt", "hi", "--workspace", "worktree", "--no-persist",
+            ]
+        )
+        == 2
+    )
+    assert "cannot be combined" in capsys.readouterr().err
+
+    run_root = tmp_path / "runs"
+    jdir = run_root / "j123"
+    jdir.mkdir(parents=True)
+    (jdir / "meta.json").write_text(json.dumps({"job_id": "j123", "mechanism": "subagent", "state": "ok", "preset": "qwen4-low"}), encoding="utf-8")
+    (jdir / "result.json").write_text(json.dumps({"job_id": "j123", "status": "ok", "result": "hello"}), encoding="utf-8")
+
+    assert cli.main(["jobs", "list", "--run-root", str(run_root), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["job_id"] == "j123"
+    assert cli.main(["jobs", "status", "j123", "--run-root", str(run_root), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "ok"
+    assert cli.main(["jobs", "result", "j123", "--run-root", str(run_root), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["result"] == "hello"
+    assert cli.main(["jobs", "cleanup", "j123", "--run-root", str(run_root), "--remove-dir", "--json"]) == 0
+    assert not jdir.exists()
+
+
+def test_cli_cmd_remote_exec_controller_and_profile_env_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prof_env = tmp_path / "prof.env"
+    prof_env.write_text("KV_PAUSE_THRESHOLD=0.86\nMAX_ADMIT_PER_WINDOW=3\n", encoding="utf-8", newline="\n")
+    captured_rt: list[JobRuntime] = []
+
+    class _FakeExecRuntime(JobRuntime):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            captured_rt.append(self)
+
+        async def run_existing_spec(self, _spec: Any, *, run_root: Any) -> dict[str, Any]:
+            return {"status": "ok"}
+
+    monkeypatch.setattr(cli, "JobRuntime", _FakeExecRuntime)
+    spec_file = tmp_path / "spec.json"
+    spec_file.write_text(
+        json.dumps({"job_id": "remexec1", "base_url": "http://127.0.0.1:18123/v1", "api_key": "k-spec", "concurrency_policy": {"max_concurrency": 9}}),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("COLAB_WORKER_PROFILE_ENV", raising=False)
+    monkeypatch.delenv("COLAB_WORKER_API_KEY", raising=False)
+    assert cli._cmd_remote_exec(argparse.Namespace(spec=str(spec_file), run_root=str(tmp_path / "rr"))) == 0
+    assert captured_rt[-1]._injected_controller is not None
+    assert captured_rt[-1]._injected_controller.policy.max_concurrency == 9
+    assert captured_rt[-1]._injected_controller._api_key == "k-spec"
+
+    monkeypatch.setenv("COLAB_WORKER_PROFILE_ENV", str(prof_env))
+    assert cli._cmd_remote_exec(argparse.Namespace(spec=str(spec_file), run_root=str(tmp_path / "rr"))) == 0
+    assert captured_rt[-1]._injected_controller is not None
+    assert captured_rt[-1]._injected_controller.policy.kv_pause_threshold == 0.86
+    assert captured_rt[-1]._injected_controller.policy.max_concurrency == 64

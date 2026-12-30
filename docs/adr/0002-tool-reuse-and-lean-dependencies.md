@@ -4,7 +4,7 @@ status: accepted
 
 # Lean standard leaf dependencies and decoupled tool reuse
 
-Rather than enforcing artificial pure-stdlib rewrites or bundling heavy meta-frameworks (e.g., LangChain, OpenHands, or Node.js runtimes), `colab-worker` installs a lean set of standard, durable leaf dependencies via `uv`: `openai` / `httpx`, `jsonschema`, the official `mcp` Python SDK, and system `ripgrep` (`rg`).
+Rather than enforcing artificial pure-stdlib rewrites or bundling heavy meta-frameworks (e.g., LangChain, OpenHands, or Node.js runtimes), `colab-worker` installs a lean set of standard, durable leaf dependencies via `uv`: `httpx`, `jsonschema`, `uvicorn`, the official `mcp` Python SDK, and system `ripgrep` (`rg`).
 
 `colab-worker` has zero dependency on private personal helper repositories (such as private `fastkit`). Built-in core tools standardize on the six timeless coding-agent primitives converged on by mature harnesses (`read_file`, `grep` via `rg`, `glob` via `rg --files`, policy-gated `bash`, and opt-in `edit_file` / `write_file`), plus a thin compatibility alias where an external workflow prompt expects `batch_search`. Tools are governed by a unified registry supporting two Permission Modes (`read_only`, `coding`), `eager` / `lazy` Tool Loading Modes, and `mcp_bridge.py` powered by the official `mcp` Python SDK for external tool servers.
 

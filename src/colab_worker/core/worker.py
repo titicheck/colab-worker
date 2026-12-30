@@ -4,53 +4,63 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import inspect
 import json
 import math
 import os
 import re
 import time
+import types
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Literal
+from typing import Any, AsyncIterator, Literal, Union, get_args, get_origin, get_type_hints
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
 from colab_worker.core.client import (
+    ChatResponse,
     ClientConfig,
     ClientHTTPStatusError,
     InferenceClient,
     ProfileRegistry,
+    _normalize_bearer_key,
     parse_env_file,
 )
 from colab_worker.core.context import ContextPolicy, TokenEstimator, compact_messages_async
 from colab_worker.core.schema import (
     format_retry_diagnostic,
+    normalize_arguments,
+    parse_json_strict,
     strip_code_fence,
     unwrap_finish_payload,
     validate_arguments,
 )
 from colab_worker.core.tools.builtins import (
+    _ACTIVE_PROCESS_TRACKER,
     ProcessTracker,
     ShellMode,
     _is_within_root,
     register_builtin_tools,
 )
 from colab_worker.core.tools.registry import PermissionMode, ToolRegistry
-from colab_worker.core.trajectory import TrajectoryWriter, TurnMetrics, WorkerSummary
+from colab_worker.core.trajectory import TrajectoryWriter, TurnMetrics, WorkerSummary, _record_error
 
 # Verified vLLM Prometheus exposition metric names (docs/research/01-qwen4-multiturn-benchmark.md §8)
 METRIC_KV_USAGE = "vllm:kv_cache_usage_perc"  # [VERIFIED]
 METRIC_WAITING = "vllm:num_requests_waiting"  # [VERIFIED]
 METRIC_RUNNING = "vllm:num_requests_running"  # [VERIFIED]
 
-_PROM_LINE_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+([^\s]+)")
-_MAX_SAMPLE_ERRORS = 5
-_MAX_ERROR_CHARS = 200
+_PROM_LINE_RE = re.compile(
+    r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(?:[^}"]|"(?:\\.|[^"\\])*")*\})?\s+([^\s]+)'
+)
+_MAX_METRICS_BYTES = 2 * 1024 * 1024
+_ALLOWED_METRICS_CONTENT_TYPES = frozenset({"", "text/plain", "application/openmetrics-text"})
+_VLLM_METRIC_NAMES = (METRIC_KV_USAGE, METRIC_WAITING, METRIC_RUNNING)
 _DEFAULT_SYSTEM_PROMPT = (
     "You are a concise, evidence-driven assistant. Use the provided tools to inspect the "
     "workspace before drawing conclusions. When done, respond with the requested result."
@@ -58,6 +68,7 @@ _DEFAULT_SYSTEM_PROMPT = (
 _PROJECT_INSTRUCTION_CANDIDATES: tuple[str, ...] = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")
 MAX_PROJECT_INSTRUCTION_BYTES = 32768
 _DEFAULT_TRANSIENT_COOLDOWN_S = 5.0
+_DEFAULT_UNSUPPORTED_COOLDOWN_S = 60.0
 
 
 @dataclass(frozen=True)
@@ -66,6 +77,7 @@ class RuntimeHooks:
 
     shell_mode: ShellMode | None = None
     on_event: Callable[[dict[str, Any]], Any] | None = None
+    on_summary: Callable[[WorkerSummary], None] | None = None
     process_tracker: ProcessTracker | None = None
     load_project_instructions: bool = True
 
@@ -152,13 +164,118 @@ def sanitize_messages_for_resume(messages: Sequence[dict[str, Any]]) -> list[dic
     return repaired
 
 
+_REDACTED_CLIENT_FIELDS: frozenset[str] = frozenset({"base_url", "api_key"})
+
+
+def _dataclass_to_remote_dict(
+    obj: Any,
+    *,
+    omit_fields: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    """Serialize non-default fields of ``obj``, omitting redacted ``ClientConfig`` fields."""
+    defaults = type(obj)()
+    out: dict[str, Any] = {}
+    for f in dataclasses.fields(obj):
+        if f.name in omit_fields:
+            continue
+        val = getattr(obj, f.name)
+        default_val = getattr(defaults, f.name)
+        if isinstance(val, ClientConfig):
+            nested = _dataclass_to_remote_dict(val, omit_fields=_REDACTED_CLIENT_FIELDS)
+            if nested:
+                out[f.name] = nested
+        elif isinstance(val, ContextPolicy):
+            nested = _dataclass_to_remote_dict(val)
+            if nested:
+                out[f.name] = nested
+        elif val != default_val:
+            out[f.name] = val
+    return out
+
+
+def _coerce_policy_value(val: Any, hint: Any, *, field_path: str) -> Any:
+    origin = get_origin(hint)
+    if origin in (Union, types.UnionType):
+        args = get_args(hint)
+        allows_none = type(None) in args
+        if val is None:
+            if allows_none:
+                return None
+            raise ValueError(f"Field {field_path!r} cannot be None.")
+        non_none = [a for a in args if a is not type(None)]
+        if len(non_none) == 1:
+            return _coerce_policy_value(val, non_none[0], field_path=field_path)
+    if hint is bool:
+        if not isinstance(val, bool):
+            raise ValueError(
+                f"Invalid bool for {field_path!r}: expected bool, got {type(val).__name__}."
+            )
+        return val
+    if hint is int:
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(
+                f"Invalid int for {field_path!r}: expected int, got {type(val).__name__}."
+            )
+        return val
+    if hint is float:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(
+                f"Invalid float for {field_path!r}: expected number, got {type(val).__name__}."
+            )
+        try:
+            fval = float(val)
+        except OverflowError as exc:
+            raise ValueError(f"Invalid float for {field_path!r}: value out of range.") from exc
+        if not math.isfinite(fval):
+            raise ValueError(f"Invalid float for {field_path!r}: must be finite, got {val!r}.")
+        return fval
+    if hint is str:
+        if not isinstance(val, str):
+            raise ValueError(
+                f"Invalid str for {field_path!r}: expected str, got {type(val).__name__}."
+            )
+        return val
+    if hint is ClientConfig:
+        return _dataclass_from_remote_dict(
+            ClientConfig, val, reject_fields=_REDACTED_CLIENT_FIELDS, prefix=field_path
+        )
+    if hint is ContextPolicy:
+        return _dataclass_from_remote_dict(ContextPolicy, val, prefix=field_path)
+    raise ValueError(f"Unsupported field type {hint!r} for {field_path!r}.")
+
+
+def _dataclass_from_remote_dict(
+    cls: type[Any],
+    data: Mapping[str, Any],
+    *,
+    reject_fields: frozenset[str] = frozenset(),
+    prefix: str = "",
+) -> Any:
+    """Strictly deserialize a remote policy mapping with fail-closed key/type checks."""
+    label = prefix or cls.__name__
+    if not isinstance(data, Mapping):
+        raise ValueError(f"Expected mapping for {label}, got {type(data).__name__}.")
+    hints = get_type_hints(cls)
+    allowed = {f.name for f in dataclasses.fields(cls)} - reject_fields
+    kwargs: dict[str, Any] = {}
+    for key, val in data.items():
+        fpath = f"{label}.{key}"
+        if not isinstance(key, str):
+            raise ValueError(f"Invalid non-string key {key!r} in {label}.")
+        if key in reject_fields:
+            raise ValueError(f"Disallowed field {fpath!r} in remote policy.")
+        if key not in allowed:
+            raise ValueError(f"Unknown field {fpath!r} in remote policy.")
+        kwargs[key] = _coerce_policy_value(val, hints[key], field_path=fpath)
+    return cls(**kwargs)
+
+
 @dataclass(frozen=True)
 class WorkerPolicy:
     """Execution guardrails and timeouts for ``run_worker``."""
 
     max_turns: int = 120  # [VERIFIED] (A100 peak 69, G4 peak 58) — see docs/research/02-live-calibration-and-qwen38-27b.md §10
     turn_budget_notice_window: int = 10  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
-    request_timeout_s: float = 1800.0  # [VERIFIED] unified with ClientConfig — see docs/research/02-live-calibration-and-qwen38-27b.md §2
     worker_timeout_s: float | None = None  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
     schema_max_retries: int = 5  # [VERIFIED] (lower bound >= 4) — see docs/research/02-live-calibration-and-qwen38-27b.md §10
     loop_window: int = 8  # [VERIFIED] (zero false aborts across 4,000+ turns) — see docs/research/02-live-calibration-and-qwen38-27b.md §10
@@ -169,28 +286,28 @@ class WorkerPolicy:
     trajectory_flush_each_turn: bool = True  # [VERIFIED] — see docs/research/02-live-calibration-and-qwen38-27b.md §10
     client_config: ClientConfig | None = None
 
+    def to_remote_dict(self) -> dict[str, Any]:
+        """Serialize only non-default policy fields, always omitting ``base_url`` and ``api_key``."""
+        return _dataclass_to_remote_dict(self)
+
+    @classmethod
+    def from_remote_dict(cls, data: Mapping[str, Any]) -> WorkerPolicy:
+        """Strictly validate and deserialize a remote ``WorkerPolicy`` mapping."""
+        return _dataclass_from_remote_dict(cls, data, prefix="WorkerPolicy")
+
     def resolved_client_config(self, base_url: str, *, api_key: str | None = None) -> ClientConfig:
         """Return an effective ``ClientConfig`` bound to ``base_url``."""
+        norm_arg = _normalize_bearer_key(api_key)
         if self.client_config is not None:
-            return ClientConfig(
+            norm_cfg = _normalize_bearer_key(self.client_config.api_key)
+            return dataclasses.replace(
+                self.client_config,
                 base_url=base_url,
-                api_key=api_key if api_key is not None else self.client_config.api_key,
-                stream=self.client_config.stream,
-                connect_timeout_s=self.client_config.connect_timeout_s,
-                first_token_timeout_s=self.client_config.first_token_timeout_s,
-                stream_idle_timeout_s=self.client_config.stream_idle_timeout_s,
-                request_timeout_s=self.client_config.request_timeout_s,
-                transport_max_retries=self.client_config.transport_max_retries,
-                retry_base_delay_s=self.client_config.retry_base_delay_s,
-                min_thinking_budget=self.client_config.min_thinking_budget,
-                min_body_reserve=self.client_config.min_body_reserve,
-                safety_margin_tokens=self.client_config.safety_margin_tokens,
-                compress_requests=self.client_config.compress_requests,
+                api_key=norm_arg or norm_cfg or "EMPTY",
             )
         return ClientConfig(
             base_url=base_url,
-            api_key=api_key if api_key is not None else "EMPTY",
-            request_timeout_s=self.request_timeout_s,
+            api_key=norm_arg or "EMPTY",
         )
 
 
@@ -233,13 +350,106 @@ class ConcurrencyPolicy:
                 raise ValueError(
                     f"Invalid integer value for MAX_ADMIT_PER_WINDOW: {raw_admit!r}"
                 ) from exc
+        unknown_overrides = set(overrides) - {f.name for f in dataclasses.fields(cls)}
+        if unknown_overrides:
+            names = ", ".join(sorted(unknown_overrides))
+            raise TypeError(f"Unexpected keyword argument(s) for ConcurrencyPolicy.from_env: {names}")
         kwargs.update(overrides)
-        return cls(**kwargs)
+        return cls.from_dict(kwargs)
 
     @classmethod
     def from_env_file(cls, path: str | Path, **overrides: Any) -> ConcurrencyPolicy:
         """Load optional per-GPU concurrency overrides from a declarative ``.env`` file."""
         return cls.from_env(parse_env_file(path), **overrides)
+
+    def to_overrides_dict(self) -> dict[str, int | float]:
+        """Return only fields that differ from default ``ConcurrencyPolicy()`` values."""
+        defaults = type(self)()
+        return {
+            f.name: getattr(self, f.name)
+            for f in dataclasses.fields(self)
+            if getattr(self, f.name) != getattr(defaults, f.name)
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ConcurrencyPolicy:
+        """Validate and deserialize a ``ConcurrencyPolicy`` mapping with strict typed bounds."""
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"Expected mapping for ConcurrencyPolicy, got {type(data).__name__}."
+            )
+        int_mins: dict[str, int] = {
+            "min_concurrency": 0,
+            "max_admit_per_window": 1,
+            "max_concurrency": 1,
+            "aimd_wins_per_increment": 1,
+        }
+        float_positive = (
+            "refresh_interval_s",
+            "aimd_backoff_base_s",
+            "aimd_backoff_max_s",
+            "metrics_timeout_s",
+        )
+        float_unit = (
+            "kv_pause_threshold",
+            "kv_resume_threshold",
+            "waiting_kv_gate",
+        )
+        kwargs: dict[str, int | float] = {}
+        for key, min_val in int_mins.items():
+            if key not in data:
+                continue
+            val = data[key]
+            if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+                raise ValueError(
+                    f"Invalid integer for ConcurrencyPolicy.{key}: {val!r} (must be int >= {min_val})."
+                )
+            kwargs[key] = val
+        for key in float_positive:
+            if key not in data:
+                continue
+            val = data[key]
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or val <= 0
+            ):
+                raise ValueError(
+                    f"Invalid float for ConcurrencyPolicy.{key}: {val!r} (must be finite > 0)."
+                )
+            kwargs[key] = float(val)
+        for key in float_unit:
+            if key not in data:
+                continue
+            val = data[key]
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or not (0.0 <= val <= 1.0)
+            ):
+                raise ValueError(
+                    f"Invalid float for ConcurrencyPolicy.{key}: {val!r} (must be finite in [0.0, 1.0])."
+                )
+            kwargs[key] = float(val)
+        policy = cls(**kwargs)
+        if policy.kv_resume_threshold > policy.kv_pause_threshold:
+            raise ValueError(
+                f"Invalid ConcurrencyPolicy: kv_resume_threshold ({policy.kv_resume_threshold}) "
+                f"> kv_pause_threshold ({policy.kv_pause_threshold})."
+            )
+        if policy.min_concurrency > policy.max_concurrency:
+            raise ValueError(
+                f"Invalid ConcurrencyPolicy: min_concurrency ({policy.min_concurrency}) "
+                f"> max_concurrency ({policy.max_concurrency})."
+            )
+        if policy.aimd_backoff_base_s > policy.aimd_backoff_max_s:
+            raise ValueError(
+                f"Invalid ConcurrencyPolicy: aimd_backoff_base_s ({policy.aimd_backoff_base_s}) "
+                f"> aimd_backoff_max_s ({policy.aimd_backoff_max_s})."
+            )
+        return policy
 
 
 @dataclass(frozen=True)
@@ -276,13 +486,17 @@ def parse_vllm_metrics(text: str) -> MetricsSnapshot | None:
             value = float(val_str)
         except ValueError:
             continue
-        if not math.isfinite(value):
-            continue
         if name == METRIC_KV_USAGE:
+            if not math.isfinite(value) or value < 0:
+                return None
             kv_values.append(value)
         elif name == METRIC_WAITING:
+            if not math.isfinite(value) or value < 0:
+                return None
             waiting_values.append(value)
         elif name == METRIC_RUNNING:
+            if not math.isfinite(value):
+                continue
             running_values.append(value)
 
     if not kv_values and not waiting_values:
@@ -310,13 +524,22 @@ def normalize_backend_origin(base_url: str) -> str:
     return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, "", ""))
 
 
-def _normalize_bearer_key(api_key: str | None) -> str | None:
-    if api_key is None:
-        return None
-    stripped = api_key.strip()
-    if not stripped or stripped == "EMPTY":
-        return None
-    return stripped
+def _resolve_effective_api_key(
+    *,
+    api_key: str | None = None,
+    client: InferenceClient | None = None,
+    policy: WorkerPolicy | None = None,
+) -> str | None:
+    candidates = (
+        api_key,
+        client.config.api_key if client is not None else None,
+        policy.client_config.api_key if (policy is not None and policy.client_config is not None) else None,
+    )
+    for raw in candidates:
+        normalized = _normalize_bearer_key(raw)
+        if normalized is not None:
+            return normalized
+    return None
 
 
 class AdaptiveConcurrencyController:
@@ -340,8 +563,6 @@ class AdaptiveConcurrencyController:
         self._sleep_fn = sleep_fn or asyncio.sleep
         self._clock_fn = clock_fn or time.monotonic
 
-        self._lock: asyncio.Lock | None = None
-        self._lock_loop: asyncio.AbstractEventLoop | None = None
         self._fetch_lock: asyncio.Lock | None = None
         self._fetch_lock_loop: asyncio.AbstractEventLoop | None = None
         self._http_client: httpx.AsyncClient | None = None
@@ -352,8 +573,8 @@ class AdaptiveConcurrencyController:
         self._paused: bool = False
         self._metrics_available: bool | None = None
         self._last_snapshot: MetricsSnapshot | None = None
-        self._last_fetch_at: float | None = None
-        self._transient_retry_after: float = 0.0
+        self._next_fetch_at: float = float("-inf")
+        self._generation: int = 0
         self._window_start_at: float | None = None
         self._window_admits: int = 0
 
@@ -370,8 +591,15 @@ class AdaptiveConcurrencyController:
 
     def set_api_key(self, api_key: str | None) -> None:
         normalized = _normalize_bearer_key(api_key)
+        if normalized is None:
+            return
         if normalized != self._api_key:
             self._api_key = normalized
+            self._generation += 1
+            self._metrics_available = None
+            self._paused = False
+            self._last_snapshot = None
+            self._next_fetch_at = float("-inf")
             self._invalidate_http_client()
 
     def update_policy(self, policy: ConcurrencyPolicy) -> None:
@@ -415,13 +643,6 @@ class AdaptiveConcurrencyController:
         self._invalidate_http_client()
         await self._close_stale_clients()
 
-    def _get_lock(self) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        if self._lock is None or self._lock_loop is not loop:
-            self._lock = asyncio.Lock()
-            self._lock_loop = loop
-        return self._lock
-
     def _get_fetch_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
         if self._fetch_lock is None or self._fetch_lock_loop is not loop:
@@ -449,20 +670,19 @@ class AdaptiveConcurrencyController:
     def last_snapshot(self) -> MetricsSnapshot | None:
         return self._last_snapshot
 
-    @property
-    def consecutive_wins(self) -> int:
-        return self._consecutive_wins
-
     def report_rate_limit(self) -> float:
         """Apply multiplicative decrease on HTTP 429 and return bounded backoff seconds."""
         floor = max(1, self.policy.min_concurrency)
         self._aimd_limit = max(floor, self._aimd_limit // 2)
         self._consecutive_wins = 0
-        backoff = min(
-            self.policy.aimd_backoff_max_s,
-            self.policy.aimd_backoff_base_s * (2**self._rate_limit_streak),
-        )
-        self._rate_limit_streak += 1
+        max_exp = 60
+        exponent = min(self._rate_limit_streak, max_exp)
+        try:
+            scaled = self.policy.aimd_backoff_base_s * (2**exponent)
+        except OverflowError:
+            scaled = self.policy.aimd_backoff_max_s
+        backoff = min(self.policy.aimd_backoff_max_s, scaled)
+        self._rate_limit_streak = min(self._rate_limit_streak + 1, max_exp)
         now = self._clock_fn()
         self._backoff_until = max(self._backoff_until, now + backoff)
         return backoff
@@ -481,19 +701,46 @@ class AdaptiveConcurrencyController:
     ) -> tuple[Literal["ok", "unsupported", "transient"], MetricsSnapshot | None]:
         await self._close_stale_clients()
         http_client = self._get_http_client()
+
+        def _fail_status(saw_vllm_names: bool = False) -> Literal["unsupported", "transient"]:
+            if self._metrics_available is True or saw_vllm_names:
+                return "transient"
+            return "unsupported"
+
         try:
-            resp = await http_client.get(self.metrics_url)
-        except (httpx.HTTPError, OSError):
+            async with asyncio.timeout(self.policy.metrics_timeout_s):
+                async with http_client.stream("GET", self.metrics_url) as resp:
+                    if resp.status_code in (404, 405):
+                        return "unsupported", None
+                    if resp.status_code in (401, 403, 408, 425, 429) or resp.status_code >= 500:
+                        return "transient", None
+                    if resp.status_code != 200:
+                        return _fail_status(), None
+                    ct = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                    if ct not in _ALLOWED_METRICS_CONTENT_TYPES:
+                        return _fail_status(), None
+                    buf = bytearray()
+                    oversized = False
+                    async for chunk in resp.aiter_bytes():
+                        if not chunk:
+                            continue
+                        if len(buf) + len(chunk) > _MAX_METRICS_BYTES:
+                            need = max(0, _MAX_METRICS_BYTES - len(buf))
+                            if need:
+                                buf.extend(chunk[:need])
+                            oversized = True
+                            break
+                        buf.extend(chunk)
+        except (httpx.HTTPError, OSError, TimeoutError):
             return "transient", None
-        if resp.status_code in (404, 405):
-            return "unsupported", None
-        if resp.status_code >= 500 or resp.status_code == 429:
-            return "transient", None
-        if resp.status_code != 200:
-            return "unsupported", None
-        snap = parse_vllm_metrics(resp.text)
+
+        text = buf.decode("utf-8", errors="replace")
+        saw_vllm = any(name in text for name in _VLLM_METRIC_NAMES)
+        if oversized:
+            return _fail_status(saw_vllm), None
+        snap = parse_vllm_metrics(text)
         if snap is None:
-            return "unsupported", None
+            return _fail_status(saw_vllm), None
         return "ok", snap
 
     def _apply_fetch_result_locked(
@@ -502,20 +749,22 @@ class AdaptiveConcurrencyController:
         snap: MetricsSnapshot | None,
         fetched_at: float,
     ) -> None:
-        self._last_fetch_at = fetched_at
         if status == "unsupported":
             self._metrics_available = False
             self._paused = False
             self._last_snapshot = None
+            self._next_fetch_at = fetched_at + max(
+                self.policy.refresh_interval_s, _DEFAULT_UNSUPPORTED_COOLDOWN_S
+            )
             return
         if status == "transient":
             # Preserve prior availability/KV hysteresis state; retry after brief cooldown.
-            self._transient_retry_after = fetched_at + max(
+            self._next_fetch_at = fetched_at + max(
                 self.policy.refresh_interval_s, _DEFAULT_TRANSIENT_COOLDOWN_S
             )
             return
         assert snap is not None
-        self._transient_retry_after = 0.0
+        self._next_fetch_at = fetched_at + self.policy.refresh_interval_s
         self._metrics_available = True
         self._last_snapshot = MetricsSnapshot(
             kv_cache_usage=snap.kv_cache_usage,
@@ -528,7 +777,7 @@ class AdaptiveConcurrencyController:
         )
         if snap.kv_cache_usage >= self.policy.kv_pause_threshold or waiting_throttle:
             self._paused = True
-        elif snap.kv_cache_usage < self.policy.kv_resume_threshold and not waiting_throttle:
+        elif snap.kv_cache_usage < self.policy.kv_resume_threshold:
             self._paused = False
 
     def _reset_window_if_expired_locked(self, now: float) -> None:
@@ -573,52 +822,43 @@ class AdaptiveConcurrencyController:
         return wait_s
 
     async def _maybe_refresh_metrics(self) -> None:
-        # Lock ordering is always _fetch_lock -> _lock to prevent deadlocks.
         async with self._get_fetch_lock():
-            now = self._clock_fn()
-            async with self._get_lock():
-                if self._metrics_available is False:
+            for _ in range(2):
+                now = self._clock_fn()
+                if now < self._next_fetch_at:
                     return
-                if now < self._transient_retry_after:
-                    return
-                if (
-                    self._last_fetch_at is not None
-                    and (now - self._last_fetch_at) < self.policy.refresh_interval_s
-                ):
-                    return
-            status, snap = await self._fetch_metrics()
-            fetched_at = self._clock_fn()
-            async with self._get_lock():
+                gen = self._generation
+                status, snap = await self._fetch_metrics()
+                if self._generation != gen:
+                    continue
+                fetched_at = self._clock_fn()
                 self._apply_fetch_result_locked(status, snap, fetched_at)
+                return
 
     async def acquire(self) -> None:
         """Acquire an execution slot respecting KV hysteresis, window cap, and AIMD limits."""
         while True:
-            lock = self._get_lock()
             now = self._clock_fn()
-            async with lock:
-                if self._in_flight < self.policy.min_concurrency:
-                    self._admit_locked(now)
-                    return
+            if self._in_flight < self.policy.min_concurrency and now >= self._backoff_until:
+                self._admit_locked(now)
+                return
 
             await self._maybe_refresh_metrics()
 
             now = self._clock_fn()
-            async with lock:
-                if self._in_flight < self.policy.min_concurrency:
-                    self._admit_locked(now)
-                    return
-                if self._can_admit_locked(now):
-                    self._admit_locked(now)
-                    return
-                wait_s = self._next_wait_s_locked(now)
+            if self._in_flight < self.policy.min_concurrency and now >= self._backoff_until:
+                self._admit_locked(now)
+                return
+            if self._can_admit_locked(now):
+                self._admit_locked(now)
+                return
+            wait_s = self._next_wait_s_locked(now)
 
             await self._sleep_fn(wait_s)
 
     async def release(self) -> None:
         """Release a previously acquired execution slot."""
-        async with self._get_lock():
-            self._in_flight = max(0, self._in_flight - 1)
+        self._in_flight = max(0, self._in_flight - 1)
 
     @asynccontextmanager
     async def slot(self) -> AsyncIterator[None]:
@@ -627,7 +867,7 @@ class AdaptiveConcurrencyController:
         try:
             yield
         finally:
-            await self.release()
+            self._in_flight = max(0, self._in_flight - 1)
 
 
 _CONTROLLERS: dict[str, AdaptiveConcurrencyController] = {}
@@ -741,29 +981,28 @@ def _build_finish_tool(json_schema: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _canonical_call_key(name: str, raw_args: Any) -> tuple[str, str]:
+def _canonical_call_key(
+    name: str,
+    raw_args: Any,
+    schema: Mapping[str, Any] | None = None,
+) -> tuple[str, str]:
+    parsed: Any
     if isinstance(raw_args, str):
         cleaned = strip_code_fence(raw_args)
-        if cleaned:
-            try:
-                parsed = json.loads(cleaned)
-                canonical = json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-                return (name, canonical)
-            except json.JSONDecodeError:
-                return (name, cleaned)
-        return (name, "{}")
-    if isinstance(raw_args, dict):
-        return (name, json.dumps(raw_args, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
-    return (name, str(raw_args).strip())
+        if not cleaned:
+            return (name, "{}")
+        try:
+            parsed = parse_json_strict(cleaned)
+        except json.JSONDecodeError:
+            return (name, cleaned)
+    elif isinstance(raw_args, dict):
+        parsed = raw_args
+    else:
+        return (name, str(raw_args).strip())
 
-
-def _record_sample_error(summary: WorkerSummary, raw_err: str) -> None:
-    text = raw_err.strip()
-    if not text:
-        return
-    truncated = text[:_MAX_ERROR_CHARS]
-    if truncated not in summary.sample_tool_errors and len(summary.sample_tool_errors) < _MAX_SAMPLE_ERRORS:
-        summary.sample_tool_errors.append(truncated)
+    if isinstance(parsed, dict) and isinstance(schema, Mapping):
+        parsed, _ = normalize_arguments(parsed, schema if isinstance(schema, dict) else dict(schema))
+    return (name, json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
 
 
 def _extract_finish_candidate(raw_args: Any) -> tuple[bool, Any, list[str]]:
@@ -772,7 +1011,7 @@ def _extract_finish_candidate(raw_args: Any) -> tuple[bool, Any, list[str]]:
         if not cleaned:
             return False, None, ["<root>: empty arguments for finish tool"]
         try:
-            parsed = json.loads(cleaned)
+            parsed = parse_json_strict(cleaned)
         except json.JSONDecodeError as exc:
             return False, None, [f"<root>: invalid JSON arguments for finish tool ({exc})"]
     else:
@@ -820,35 +1059,15 @@ async def run_worker(
     initial_messages: Sequence[dict[str, Any]] | None = None,
 ) -> WorkerResult:
     """Execute a single model-agnostic, task-agnostic multi-turn worker loop."""
+    if json_schema is not None and registry is not None and "finish" in registry._tools:
+        raise ValueError("Tool name 'finish' is reserved when json_schema is provided.")
     worker_policy = policy or WorkerPolicy()
     active_hooks = hooks or RuntimeHooks()
-    active_tracker = active_hooks.process_tracker
-    active_controller = (
-        controller
-        if controller is not None
-        else get_concurrency_controller(base_url, api_key=api_key)
-    )
-
-    if registry is None:
-        active_registry = ToolRegistry(permission_mode=permission_mode)
-        roots = allowed_roots if allowed_roots is not None else [target_root]
-        register_builtin_tools(
-            active_registry,
-            roots,
-            include_batch_search_alias=include_batch_search_alias,
-            shell_mode=active_hooks.shell_mode,
-            process_tracker=active_tracker,
-        )
-    else:
-        active_registry = registry
-
-    owns_client = client is None
-    if owns_client:
-        client_cfg = worker_policy.resolved_client_config(base_url, api_key=api_key)
-        active_client = InferenceClient(client_cfg, registry=profile_registry)
-    else:
-        active_client = client
-
+    parent_tracker = _ACTIVE_PROCESS_TRACKER.get() or active_hooks.process_tracker
+    worker_tracker = parent_tracker.child() if parent_tracker is not None else ProcessTracker()
+    tracker_token = _ACTIVE_PROCESS_TRACKER.set(worker_tracker)
+    active_client: InferenceClient | None = None
+    owns_client = False
     summary = WorkerSummary(operator=operator)
     turns: list[TurnMetrics] = []
     started = time.monotonic()
@@ -862,9 +1081,7 @@ async def run_worker(
     def _emit_trajectory(event: dict[str, Any]) -> None:
         if trajectory_writer is None:
             return
-        if trajectory_writer.flush_each_turn != worker_policy.trajectory_flush_each_turn:
-            trajectory_writer.flush_each_turn = worker_policy.trajectory_flush_each_turn
-        trajectory_writer.record(event)
+        trajectory_writer.record(event, flush=worker_policy.trajectory_flush_each_turn)
 
     async def _emit_hook(event: dict[str, Any], messages_snapshot: list[dict[str, Any]] | None = None) -> None:
         cb = active_hooks.on_event
@@ -877,49 +1094,79 @@ async def run_worker(
         if inspect.isawaitable(maybe):
             await maybe
 
-    async def _run_loop() -> WorkerResult:
-        nonlocal finish_unwrapped, loop_detected, latest_messages
-
-        preset_spec = active_client.registry.get_preset(preset)
-        # Pass-3 Guard #1: fail fast on typos in explicit WorkerPolicy.compaction_preset.
-        if worker_policy.compaction_preset is not None:
-            active_client.registry.get_preset(worker_policy.compaction_preset)
-
-        echo_reasoning = bool(
-            getattr(preset_spec, "echo_reasoning", False)
-            or preset_spec.extra_body.get("echo_reasoning", False)
+    try:
+        effective_api_key = _resolve_effective_api_key(
+            api_key=api_key,
+            client=client,
+            policy=worker_policy,
+        )
+        active_controller = (
+            controller
+            if controller is not None
+            else get_concurrency_controller(base_url, api_key=effective_api_key)
         )
 
-        model_info = await active_client.detect_model_info()
-        max_model_len = model_info.max_model_len
-        effective_model = model if model is not None else model_info.model_id
-
-        ctx_pol = worker_policy.context_policy
-        estimator = TokenEstimator(ctx_pol.initial_bytes_per_token)
-        if initial_messages is not None:
-            # Freeze existing prefix byte-for-byte on resume to preserve Prefix Cache.
-            messages: list[dict[str, Any]] = sanitize_messages_for_resume(initial_messages)
-            messages.append({"role": "user", "content": prompt})
+        if registry is None:
+            active_registry = ToolRegistry(permission_mode=permission_mode)
+            roots = allowed_roots if allowed_roots is not None else [target_root]
+            register_builtin_tools(
+                active_registry,
+                roots,
+                include_batch_search_alias=include_batch_search_alias,
+                shell_mode=active_hooks.shell_mode,
+                process_tracker=worker_tracker,
+            )
         else:
-            sys_text = system_prompt or _DEFAULT_SYSTEM_PROMPT
-            if system_prompt is None and active_hooks.load_project_instructions:
-                project_instr = load_workspace_instructions(target_root)
-                if project_instr:
-                    sys_text = f"{sys_text}\n\n{project_instr}"
-            messages = [
-                {"role": "system", "content": sys_text},
-                {"role": "user", "content": prompt},
-            ]
-        latest_messages = messages
-        recent_calls: deque[tuple[str, str]] = deque(maxlen=max(1, worker_policy.loop_window))
-        finish_tool = _build_finish_tool(json_schema) if json_schema is not None else None
+            active_registry = registry
 
-        resolved_summary_preset = (
-            worker_policy.compaction_preset
-            or active_client.registry.get_compaction_preset(preset)
-        )
-        if resolved_summary_preset is not None and resolved_summary_preset in active_client.registry.list_presets():
-            summary_spec = active_client.registry.get_preset(resolved_summary_preset)
+        owns_client = client is None
+        if owns_client:
+            client_cfg = worker_policy.resolved_client_config(base_url, api_key=effective_api_key)
+            active_client = InferenceClient(client_cfg, registry=profile_registry)
+        else:
+            active_client = client
+
+        async def _run_loop() -> WorkerResult:
+            nonlocal finish_unwrapped, loop_detected, latest_messages
+            assert active_client is not None
+
+            preset_spec = active_client.registry.get_preset(preset)
+            # Pass-3 Guard #1: fail fast on typos in explicit WorkerPolicy.compaction_preset.
+            if worker_policy.compaction_preset is not None:
+                active_client.registry.get_preset(worker_policy.compaction_preset)
+
+            echo_reasoning = bool(preset_spec.echo_reasoning)
+
+            model_info = await active_client.detect_model_info(preferred_model=model)
+            max_model_len = model_info.max_model_len
+            effective_model = model if model is not None else model_info.model_id
+
+            ctx_pol = worker_policy.context_policy
+            estimator = TokenEstimator(ctx_pol.initial_bytes_per_token)
+            if initial_messages is not None:
+                # Freeze existing prefix byte-for-byte on resume to preserve Prefix Cache.
+                messages: list[dict[str, Any]] = sanitize_messages_for_resume(initial_messages)
+                messages.append({"role": "user", "content": prompt})
+            else:
+                sys_text = system_prompt or _DEFAULT_SYSTEM_PROMPT
+                if system_prompt is None and active_hooks.load_project_instructions:
+                    project_instr = load_workspace_instructions(target_root)
+                    if project_instr:
+                        sys_text = f"{sys_text}\n\n{project_instr}"
+                messages = [
+                    {"role": "system", "content": sys_text},
+                    {"role": "user", "content": prompt},
+                ]
+            latest_messages = messages
+            recent_calls: deque[tuple[str, str]] = deque(maxlen=max(1, worker_policy.loop_window))
+            finish_tool = _build_finish_tool(json_schema) if json_schema is not None else None
+
+            resolved_summary_preset = (
+                worker_policy.compaction_preset
+                or active_client.registry.get_compaction_preset(preset)
+            )
+            target_summary_preset = resolved_summary_preset or preset
+            summary_spec = active_client.registry.get_preset(target_summary_preset)
             if summary_spec.thinking_token_budget is None:
                 summary_override: dict[str, Any] = {"max_tokens": ctx_pol.stage2_summary_max_tokens}
                 summary_output_reserve = ctx_pol.stage2_summary_max_tokens
@@ -934,232 +1181,263 @@ async def run_worker(
                     "max_tokens": summary_total,
                 }
                 summary_output_reserve = summary_total
-        else:
-            resolved_summary_preset = None
-            summary_override = {"max_tokens": ctx_pol.stage2_summary_max_tokens}
-            summary_output_reserve = ctx_pol.stage2_summary_max_tokens
 
-        context_summary_preset: str | None = None
-
-        async def _summarize_for_compaction(
-            summary_messages: Sequence[dict[str, Any]],
-            max_summary_tokens: int,
-        ) -> str:
-            nonlocal context_summary_preset
-            target_preset = resolved_summary_preset if resolved_summary_preset is not None else preset
-            context_summary_preset = target_preset
-            resp = await active_client.chat_with_override(
-                list(summary_messages),
-                preset=target_preset,
-                preset_override=summary_override,
-                tools=None,
-                max_model_len=max_model_len,
-                estimated_prompt_tokens=estimator.estimate_messages(summary_messages),
-                model=effective_model,
-            )
-            return resp.content
-
-        for turn_idx in range(1, worker_policy.max_turns + 1):
-            context_edited = False
-            compaction_stage = 0
-            context_summarized = False
-            context_summary_fallback = False
-            context_summary_preset = None
-            est_before = estimator.estimate_messages(messages)
-            est_prompt_tokens = est_before
+            watermark_max_tokens = preset_spec.max_tokens
             if max_model_len is not None:
-                compaction = await compact_messages_async(
-                    messages,
-                    max_model_len,
-                    preset_spec.max_tokens,
-                    estimator,
-                    ctx_pol,
-                    summarizer=_summarize_for_compaction,
-                    summary_output_reserve=summary_output_reserve,
-                )
-                messages = compaction.messages
-                latest_messages = messages
-                context_edited = compaction.edited
-                compaction_stage = compaction.stage
-                context_summarized = compaction.summarized
-                context_summary_fallback = compaction.summary_fallback
-                est_before = compaction.est_tokens_before
-                est_prompt_tokens = compaction.est_tokens_after
-                if context_edited:
-                    summary.context_edits_count += 1
+                usable = max_model_len - ctx_pol.reserve_safety_margin
+                if usable <= 0:
+                    raise ValueError(
+                        f"max_model_len ({max_model_len}) must exceed "
+                        f"reserve_safety_margin ({ctx_pol.reserve_safety_margin})."
+                    )
+                min_in = min(usable // 2, max(2048, usable // 4))
+                max_output_cap = max(1, usable - min_in)
+                watermark_max_tokens = min(preset_spec.max_tokens, max_output_cap)
+                capped_summary_reserve = min(summary_output_reserve, max_output_cap)
+                if capped_summary_reserve < summary_output_reserve:
+                    summary_output_reserve = capped_summary_reserve
+                    summary_override["max_tokens"] = summary_output_reserve
+                    existing_thinking = summary_override.get("thinking_token_budget")
+                    if isinstance(existing_thinking, int) and not isinstance(existing_thinking, bool):
+                        capped_t = min(
+                            existing_thinking,
+                            max(0, summary_output_reserve - active_client.config.min_body_reserve),
+                        )
+                        if capped_t < active_client.config.min_thinking_budget:
+                            summary_override["thinking_token_budget"] = None
+                        else:
+                            summary_override["thinking_token_budget"] = capped_t
 
-            measured_bytes = estimator.measure_bytes(messages)
-            request_tools = active_registry.openai_tools()
-            if finish_tool is not None:
-                request_tools.append(finish_tool)
+            context_summary_preset: str | None = None
+            current_turn_idx = 0
 
-            try:
-                response = await active_client.chat(
-                    messages,
-                    preset=preset,
-                    tools=request_tools or None,
-                    max_model_len=max_model_len,
-                    estimated_prompt_tokens=est_prompt_tokens,
-                    model=effective_model,
-                )
-            except ClientHTTPStatusError as exc:
-                if exc.status_code == 429:
+            async def _chat_with_aimd(
+                call_messages: Sequence[dict[str, Any]],
+                *,
+                call_preset: str,
+                tools: Sequence[dict[str, Any]] | None,
+                est_prompt_tokens: int,
+                preset_override: dict[str, Any] | None = None,
+            ) -> ChatResponse:
+                saw_429 = False
+
+                def _on_rate_limit() -> None:
+                    nonlocal saw_429
+                    saw_429 = True
                     active_controller.report_rate_limit()
-                raise
-            active_controller.report_success()
 
-            if response.prompt_tokens > 0:
-                estimator.calibrate(measured_bytes, response.prompt_tokens)
+                try:
+                    if preset_override is not None:
+                        resp = await active_client.chat_with_override(
+                            list(call_messages),
+                            preset=call_preset,
+                            preset_override=preset_override,
+                            tools=tools,
+                            max_model_len=max_model_len,
+                            estimated_prompt_tokens=est_prompt_tokens,
+                            model=effective_model,
+                            on_rate_limit=_on_rate_limit,
+                        )
+                    else:
+                        resp = await active_client.chat(
+                            list(call_messages),
+                            preset=call_preset,
+                            tools=tools,
+                            max_model_len=max_model_len,
+                            estimated_prompt_tokens=est_prompt_tokens,
+                            model=effective_model,
+                            on_rate_limit=_on_rate_limit,
+                        )
+                except ClientHTTPStatusError as exc:
+                    if exc.status_code == 429 and not saw_429:
+                        active_controller.report_rate_limit()
+                    raise
+                if not saw_429:
+                    active_controller.report_success()
+                return resp
 
-            turn_metric = TurnMetrics(
-                operator=operator,
-                reasoning_tokens=response.reasoning_tokens,
-                prompt_tokens=response.prompt_tokens,
-                completion_tokens=response.completion_tokens,
-                budget_saturated=response.budget_saturated,
-                context_edited=context_edited,
-            )
-            if response.budget_saturated:
-                summary.budget_saturation_count += 1
-
-            assistant_msg: dict[str, Any] = {
-                "role": "assistant",
-                "content": response.content,
-            }
-            if response.tool_calls:
-                assistant_msg["tool_calls"] = response.tool_calls
-            if echo_reasoning and response.reasoning:
-                assistant_msg["reasoning"] = response.reasoning
-            messages.append(assistant_msg)
-
-            async def _commit_turn(extra: dict[str, Any] | None = None) -> None:
-                turns.append(turn_metric)
-                summary.turns.append(turn_metric)
-                event: dict[str, Any] = {
-                    "event": "turn",
+            async def _summarize_for_compaction(
+                summary_messages: Sequence[dict[str, Any]],
+                max_summary_tokens: int,
+            ) -> str:
+                nonlocal context_summary_preset
+                context_summary_preset = target_summary_preset
+                resp = await _chat_with_aimd(
+                    summary_messages,
+                    call_preset=target_summary_preset,
+                    preset_override=summary_override,
+                    tools=None,
+                    est_prompt_tokens=estimator.estimate_messages(summary_messages),
+                )
+                summary.compaction_prompt_tokens += resp.prompt_tokens
+                summary.compaction_completion_tokens += resp.completion_tokens
+                summary.compaction_reasoning_tokens += resp.reasoning_tokens
+                compaction_event: dict[str, Any] = {
+                    "event": "compaction",
                     "role": role,
                     "operator": operator,
-                    "preset": preset,
-                    "turn": turn_idx,
-                    "prompt_tokens": turn_metric.prompt_tokens,
-                    "completion_tokens": turn_metric.completion_tokens,
-                    "reasoning_tokens": turn_metric.reasoning_tokens,
-                    "budget_saturated": turn_metric.budget_saturated,
-                    "context_edited": turn_metric.context_edited,
-                    "context_compaction_stage": compaction_stage,
-                    "context_summarized": context_summarized,
-                    "context_summary_fallback": context_summary_fallback,
-                    "context_summary_preset": context_summary_preset if compaction_stage == 2 else None,
-                    "context_est_before": est_before,
-                    "context_est_after": est_prompt_tokens,
-                    "arg_norm_count": turn_metric.arg_norm_count,
-                    "schema_retry": turn_metric.schema_retry,
-                    "tool_errors": list(turn_metric.tool_errors),
-                    "latency_s": response.latency_s,
+                    "preset": target_summary_preset,
+                    "turn": current_turn_idx,
+                    "prompt_tokens": resp.prompt_tokens,
+                    "completion_tokens": resp.completion_tokens,
+                    "reasoning_tokens": resp.reasoning_tokens,
+                    "latency_s": resp.latency_s,
                 }
-                if extra:
-                    event.update(extra)
-                _emit_trajectory(event)
-                await _emit_hook(event, messages)
+                _emit_trajectory(compaction_event)
+                await _emit_hook(compaction_event, None)
+                return resp.content
 
-            # Case 1: Plain-text response (no tool calls).
-            if not response.tool_calls:
-                if json_schema is None:
-                    await _commit_turn({"finish": "text"})
-                    return WorkerResult(
-                        status="ok",
-                        result=response.content,
-                        text=response.content,
-                        summary=summary,
-                        turns=turns,
-                        finish_unwrapped=False,
-                        loop_detected=False,
-                        role=role,
-                        preset=preset,
-                        elapsed_s=time.monotonic() - started,
-                        messages=copy.deepcopy(messages),
+            for turn_idx in range(1, worker_policy.max_turns + 1):
+                current_turn_idx = turn_idx
+                context_edited = False
+                compaction_stage = 0
+                context_summarized = False
+                context_summary_fallback = False
+                context_summary_preset = None
+                request_tools = active_registry.openai_tools()
+                if finish_tool is not None:
+                    request_tools.append(finish_tool)
+                tools_for_est = request_tools or None
+
+                if max_model_len is not None:
+                    compaction = await compact_messages_async(
+                        messages,
+                        max_model_len,
+                        watermark_max_tokens,
+                        estimator,
+                        ctx_pol,
+                        summarizer=_summarize_for_compaction,
+                        summary_output_reserve=summary_output_reserve,
+                        tools=tools_for_est,
                     )
+                    messages = compaction.messages
+                    latest_messages = messages
+                    context_edited = compaction.edited
+                    compaction_stage = compaction.stage
+                    context_summarized = compaction.summarized
+                    context_summary_fallback = compaction.summary_fallback
+                    est_before = compaction.est_tokens_before
+                    est_prompt_tokens = compaction.est_tokens_after
+                    measured_bytes = compaction.bytes_after
+                    if context_edited:
+                        summary.context_edits_count += 1
+                else:
+                    measured_bytes = estimator.measure_bytes(messages, tools=tools_for_est)
+                    est_before = estimator.tokens_for_bytes(measured_bytes)
+                    est_prompt_tokens = est_before
 
-                candidate, norm_count = unwrap_finish_payload(response.content, json_schema)
-                if norm_count > 0:
-                    finish_unwrapped = True
-                    turn_metric.arg_norm_count += norm_count
-                    summary.arg_norm_count += norm_count
-                errors = validate_arguments(candidate, json_schema)
-                if not errors:
-                    await _commit_turn({"finish": "text_structured"})
-                    return WorkerResult(
-                        status="ok",
-                        result=candidate,
-                        text=json.dumps(candidate, ensure_ascii=False),
-                        summary=summary,
-                        turns=turns,
-                        finish_unwrapped=finish_unwrapped,
-                        loop_detected=False,
-                        role=role,
-                        preset=preset,
-                        elapsed_s=time.monotonic() - started,
-                        messages=copy.deepcopy(messages),
-                    )
+                response = await _chat_with_aimd(
+                    messages,
+                    call_preset=preset,
+                    tools=tools_for_est,
+                    est_prompt_tokens=est_prompt_tokens,
+                )
 
-                summary.schema_retries += 1
-                turn_metric.schema_retry = True
-                diag = format_retry_diagnostic(errors)
-                await _commit_turn({"schema_errors": errors})
-                if summary.schema_retries > worker_policy.schema_max_retries:
-                    raise WorkerExecutionError(
-                        f"Exceeded schema_max_retries ({worker_policy.schema_max_retries}): {diag}",
-                        error_kind="schema_retries_exceeded",
-                        summary=summary,
-                        messages=copy.deepcopy(messages),
-                    )
-                notice = _turn_budget_notice(turn_idx, worker_policy)
-                user_msg = f"{diag}\n\n{notice}" if notice else diag
-                messages.append({"role": "user", "content": user_msg})
-                continue
+                if response.prompt_tokens > 0:
+                    estimator.calibrate(measured_bytes, response.prompt_tokens)
 
-            # Case 2: One or more tool calls.
-            last_tool_msg_idx: int | None = None
-            for tc_idx, tc in enumerate(response.tool_calls):
-                call_id, name, raw_args = _parse_tool_call(tc)
+                turn_metric = TurnMetrics(
+                    operator=operator,
+                    reasoning_tokens=response.reasoning_tokens,
+                    prompt_tokens=response.prompt_tokens,
+                    completion_tokens=response.completion_tokens,
+                    budget_saturated=response.budget_saturated,
+                    context_edited=context_edited,
+                )
 
-                if json_schema is not None and name == "finish":
-                    ok_wrap, raw_payload, wrap_errors = _extract_finish_candidate(raw_args)
-                    if not ok_wrap:
-                        summary.schema_retries += 1
-                        turn_metric.schema_retry = True
-                        diag = format_retry_diagnostic(wrap_errors)
-                        if summary.schema_retries > worker_policy.schema_max_retries:
-                            await _commit_turn({"schema_errors": wrap_errors})
-                            raise WorkerExecutionError(
-                                f"Exceeded schema_max_retries ({worker_policy.schema_max_retries}): {diag}",
-                                error_kind="schema_retries_exceeded",
-                                summary=summary,
-                                messages=copy.deepcopy(messages),
-                            )
-                        messages.append({"role": "tool", "tool_call_id": call_id, "content": diag})
-                        last_tool_msg_idx = len(messages) - 1
-                        continue
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": response.content,
+                }
+                if response.tool_calls:
+                    assistant_msg["tool_calls"] = response.tool_calls
+                if echo_reasoning and response.reasoning:
+                    assistant_msg["reasoning"] = response.reasoning
+                messages.append(assistant_msg)
 
+                async def _commit_turn(extra: dict[str, Any] | None = None) -> None:
+                    turns.append(turn_metric)
+                    summary.turns.append(turn_metric)
+                    if turn_metric.budget_saturated:
+                        summary.budget_saturation_count += 1
+                    event: dict[str, Any] = {
+                        "event": "turn",
+                        "role": role,
+                        "operator": operator,
+                        "preset": preset,
+                        "turn": turn_idx,
+                        "prompt_tokens": turn_metric.prompt_tokens,
+                        "completion_tokens": turn_metric.completion_tokens,
+                        "reasoning_tokens": turn_metric.reasoning_tokens,
+                        "budget_saturated": turn_metric.budget_saturated,
+                        "context_edited": turn_metric.context_edited,
+                        "context_compaction_stage": compaction_stage,
+                        "context_summarized": context_summarized,
+                        "context_summary_fallback": context_summary_fallback,
+                        "context_summary_preset": context_summary_preset if compaction_stage == 2 else None,
+                        "context_est_before": est_before,
+                        "context_est_after": est_prompt_tokens,
+                        "arg_norm_count": turn_metric.arg_norm_count,
+                        "schema_retry": turn_metric.schema_retry,
+                        "tool_errors": list(turn_metric.tool_errors),
+                        "latency_s": response.latency_s,
+                    }
+                    if extra:
+                        event.update(extra)
+                    _emit_trajectory(event)
+                    await _emit_hook(event, messages)
+
+                def _validate_finish_candidate(raw_payload: Any) -> tuple[bool, Any, list[str]]:
+                    nonlocal finish_unwrapped
+                    assert json_schema is not None
                     candidate, norm_count = unwrap_finish_payload(raw_payload, json_schema)
                     if norm_count > 0:
-                        finish_unwrapped = True
                         turn_metric.arg_norm_count += norm_count
                         summary.arg_norm_count += norm_count
                     errors = validate_arguments(candidate, json_schema)
                     if not errors:
-                        messages.append({"role": "tool", "tool_call_id": call_id, "content": "Accepted."})
-                        for trailing_tc in response.tool_calls[tc_idx + 1 :]:
-                            trailing_id, _, _ = _parse_tool_call(trailing_tc)
-                            if trailing_id:
-                                messages.append(
-                                    {
-                                        "role": "tool",
-                                        "tool_call_id": trailing_id,
-                                        "content": "Skipped because task finished.",
-                                    }
-                                )
-                        await _commit_turn({"finish": "tool"})
+                        finish_unwrapped = norm_count > 0
+                    return (not errors), candidate, errors
+
+                async def _record_schema_retry(
+                    errors: list[str], *, commit_always: bool = False
+                ) -> str:
+                    summary.schema_retries += 1
+                    turn_metric.schema_retry = True
+                    diag = format_retry_diagnostic(errors)
+                    exceeded = summary.schema_retries > worker_policy.schema_max_retries
+                    if commit_always or exceeded:
+                        await _commit_turn({"schema_errors": errors})
+                    if exceeded:
+                        raise WorkerExecutionError(
+                            f"Exceeded schema_max_retries ({worker_policy.schema_max_retries}): {diag}",
+                            error_kind="schema_retries_exceeded",
+                            summary=summary,
+                            messages=copy.deepcopy(messages),
+                        )
+                    return diag
+
+                # Case 1: Plain-text response (no tool calls).
+                if not response.tool_calls:
+                    if json_schema is None:
+                        await _commit_turn({"finish": "text"})
+                        return WorkerResult(
+                            status="ok",
+                            result=response.content,
+                            text=response.content,
+                            summary=summary,
+                            turns=turns,
+                            finish_unwrapped=False,
+                            loop_detected=False,
+                            role=role,
+                            preset=preset,
+                            elapsed_s=time.monotonic() - started,
+                            messages=copy.deepcopy(messages),
+                        )
+
+                    ok_finish, candidate, errors = _validate_finish_candidate(response.content)
+                    if ok_finish:
+                        await _commit_turn({"finish": "text_structured"})
                         return WorkerResult(
                             status="ok",
                             result=candidate,
@@ -1174,104 +1452,137 @@ async def run_worker(
                             messages=copy.deepcopy(messages),
                         )
 
-                    summary.schema_retries += 1
-                    turn_metric.schema_retry = True
-                    diag = format_retry_diagnostic(errors)
-                    if summary.schema_retries > worker_policy.schema_max_retries:
-                        await _commit_turn({"schema_errors": errors})
-                        raise WorkerExecutionError(
-                            f"Exceeded schema_max_retries ({worker_policy.schema_max_retries}): {diag}",
-                            error_kind="schema_retries_exceeded",
+                    diag = await _record_schema_retry(errors, commit_always=True)
+                    notice = _turn_budget_notice(turn_idx, worker_policy)
+                    user_msg = f"{diag}\n\n{notice}" if notice else diag
+                    messages.append({"role": "user", "content": user_msg})
+                    continue
+
+                # Case 2: One or more tool calls.
+                last_tool_msg_idx: int | None = None
+                for tc_idx, tc in enumerate(response.tool_calls):
+                    call_id, name, raw_args = _parse_tool_call(tc)
+
+                    if json_schema is not None and name == "finish":
+                        ok_wrap, raw_payload, wrap_errors = _extract_finish_candidate(raw_args)
+                        if not ok_wrap:
+                            diag = await _record_schema_retry(wrap_errors)
+                            messages.append({"role": "tool", "tool_call_id": call_id, "content": diag})
+                            last_tool_msg_idx = len(messages) - 1
+                            continue
+
+                        ok_finish, candidate, errors = _validate_finish_candidate(raw_payload)
+                        if ok_finish:
+                            messages.append({"role": "tool", "tool_call_id": call_id, "content": "Accepted."})
+                            for trailing_tc in response.tool_calls[tc_idx + 1 :]:
+                                trailing_id, _, _ = _parse_tool_call(trailing_tc)
+                                if trailing_id:
+                                    messages.append(
+                                        {
+                                            "role": "tool",
+                                            "tool_call_id": trailing_id,
+                                            "content": "Skipped because task finished.",
+                                        }
+                                    )
+                            await _commit_turn({"finish": "tool"})
+                            return WorkerResult(
+                                status="ok",
+                                result=candidate,
+                                text=json.dumps(candidate, ensure_ascii=False),
+                                summary=summary,
+                                turns=turns,
+                                finish_unwrapped=finish_unwrapped,
+                                loop_detected=False,
+                                role=role,
+                                preset=preset,
+                                elapsed_s=time.monotonic() - started,
+                                messages=copy.deepcopy(messages),
+                            )
+
+                        diag = await _record_schema_retry(errors)
+                        messages.append({"role": "tool", "tool_call_id": call_id, "content": diag})
+                        last_tool_msg_idx = len(messages) - 1
+                        continue
+
+                    tool_spec = active_registry._tools.get(name)
+                    call_key = _canonical_call_key(
+                        name,
+                        raw_args,
+                        tool_spec.parameters if tool_spec is not None else None,
+                    )
+                    recent_calls.append(call_key)
+                    repeat_count = recent_calls.count(call_key)
+                    if repeat_count >= worker_policy.loop_abort_count:
+                        loop_detected = True
+                        await _commit_turn({"loop_abort": {"tool": name, "count": repeat_count}})
+                        raise WorkerLoopError(
+                            f"Loop detected: tool '{name}' repeated {repeat_count} times "
+                            f"within the last {worker_policy.loop_window} calls.",
                             summary=summary,
                             messages=copy.deepcopy(messages),
                         )
-                    messages.append({"role": "tool", "tool_call_id": call_id, "content": diag})
-                    last_tool_msg_idx = len(messages) - 1
-                    continue
 
-                call_key = _canonical_call_key(name, raw_args)
-                recent_calls.append(call_key)
-                repeat_count = recent_calls.count(call_key)
-                if repeat_count >= worker_policy.loop_abort_count:
-                    loop_detected = True
-                    await _commit_turn({"loop_abort": {"tool": name, "count": repeat_count}})
-                    raise WorkerLoopError(
-                        f"Loop detected: tool '{name}' repeated {repeat_count} times "
-                        f"within the last {worker_policy.loop_window} calls.",
-                        summary=summary,
-                        messages=copy.deepcopy(messages),
-                    )
+                    await _emit_hook({"event": "tool_start", "tool": name, "turn": turn_idx})
+                    tool_res = await active_registry.call(name, raw_args)
+                    turn_metric.arg_norm_count += tool_res.norm_count
+                    summary.arg_norm_count += tool_res.norm_count
+                    if tool_res.is_error:
+                        err_text = tool_res.error_message or tool_res.output
+                        turn_metric.tool_errors.append(err_text)
+                        summary.tool_error_count += 1
+                        _record_error(summary, err_text)
 
-                await _emit_hook({"event": "tool_start", "tool": name, "turn": turn_idx})
-                tool_res = await active_registry.call(name, raw_args)
-                turn_metric.arg_norm_count += tool_res.norm_count
-                summary.arg_norm_count += tool_res.norm_count
-                if tool_res.is_error:
-                    err_text = tool_res.error_message or tool_res.output
-                    turn_metric.tool_errors.append(err_text)
-                    summary.tool_error_count += 1
-                    _record_sample_error(summary, err_text)
-
-                output_text = tool_res.output
-                if repeat_count == worker_policy.loop_warn_count:
-                    output_text += (
-                        f"\n\n[LOOP_WARNING] You have called '{name}' with identical arguments "
-                        f"{repeat_count} times in the last {worker_policy.loop_window} calls. "
-                        "Change your approach or wrap up; one more repeat will abort this worker."
-                    )
-
-                messages.append(
-                    {"role": "tool", "tool_call_id": call_id, "content": output_text}
-                )
-                last_tool_msg_idx = len(messages) - 1
-
-            notice = _turn_budget_notice(turn_idx, worker_policy)
-            if notice:
-                if last_tool_msg_idx is not None:
-                    messages[last_tool_msg_idx]["content"] += f"\n\n{notice}"
-                else:
-                    messages.append({"role": "user", "content": notice})
-
-            await _commit_turn()
-
-        raise WorkerExecutionError(
-            f"Worker exceeded max_turns ({worker_policy.max_turns}).",
-            error_kind="max_turns_exceeded",
-            summary=summary,
-            messages=copy.deepcopy(messages),
-        )
-
-    try:
-        async with active_controller.slot():
-            try:
-                if worker_policy.worker_timeout_s is not None:
-                    try:
-                        res = await asyncio.wait_for(
-                            _run_loop(),
-                            timeout=worker_policy.worker_timeout_s,
+                    output_text = tool_res.output
+                    if repeat_count == worker_policy.loop_warn_count:
+                        output_text += (
+                            f"\n\n[LOOP_WARNING] You have called '{name}' with identical arguments "
+                            f"{repeat_count} times in the last {worker_policy.loop_window} calls. "
+                            "Change your approach or wrap up; one more repeat will abort this worker."
                         )
-                    except TimeoutError as exc:
-                        if active_tracker is not None:
-                            active_tracker.kill_all()
-                        raise WorkerExecutionError(
-                            f"Worker exceeded worker_timeout_s={worker_policy.worker_timeout_s}s.",
-                            error_kind="worker_timeout",
-                            summary=summary,
-                            messages=copy.deepcopy(latest_messages),
-                        ) from exc
-                else:
-                    res = await _run_loop()
-            finally:
-                if owns_client:
-                    await active_client.aclose()
+
+                    messages.append(
+                        {"role": "tool", "tool_call_id": call_id, "content": output_text}
+                    )
+                    last_tool_msg_idx = len(messages) - 1
+
+                notice = _turn_budget_notice(turn_idx, worker_policy)
+                if notice:
+                    assert last_tool_msg_idx is not None
+                    messages[last_tool_msg_idx]["content"] += f"\n\n{notice}"
+
+                await _commit_turn()
+
+            raise WorkerExecutionError(
+                f"Worker exceeded max_turns ({worker_policy.max_turns}).",
+                error_kind="max_turns_exceeded",
+                summary=summary,
+                messages=copy.deepcopy(messages),
+            )
+
+        if worker_policy.worker_timeout_s is not None:
+            timeout_cm = asyncio.timeout(worker_policy.worker_timeout_s)
+            try:
+                async with timeout_cm:
+                    async with active_controller.slot():
+                        res = await _run_loop()
+            except TimeoutError as exc:
+                if not timeout_cm.expired():
+                    raise
+                raise WorkerExecutionError(
+                    f"Worker exceeded worker_timeout_s={worker_policy.worker_timeout_s}s.",
+                    error_kind="worker_timeout",
+                    summary=summary,
+                    messages=copy.deepcopy(latest_messages),
+                ) from exc
+        else:
+            async with active_controller.slot():
+                res = await _run_loop()
         terminal_status = res.status
         return res
     except asyncio.CancelledError:
         terminal_status = "cancelled"
         terminal_error_kind = "cancelled"
         terminal_error_message = "Worker cancelled."
-        if active_tracker is not None:
-            active_tracker.kill_all()
         raise
     except WorkerExecutionError as exc:
         terminal_error_kind = exc.error_kind
@@ -1290,6 +1601,15 @@ async def run_worker(
             messages=copy.deepcopy(latest_messages),
         ) from exc
     finally:
+        if terminal_status != "ok":
+            worker_tracker.kill_all()
+        _ACTIVE_PROCESS_TRACKER.reset(tracker_token)
+        worker_tracker.detach()
+        if active_hooks.on_summary is not None:
+            try:
+                active_hooks.on_summary(summary)
+            except Exception:
+                pass
         elapsed = time.monotonic() - started
         end_event = {
             "event": "worker_end",
@@ -1305,7 +1625,15 @@ async def run_worker(
             "loop_detected": loop_detected,
             "summary": summary.to_dict(),
         }
-        _emit_trajectory(end_event)
+        try:
+            _emit_trajectory(end_event)
+        except Exception:
+            pass
+        if owns_client and active_client is not None:
+            try:
+                await active_client.aclose()
+            except Exception:
+                pass
         try:
             await _emit_hook(end_event, latest_messages)
         except Exception:

@@ -40,6 +40,9 @@ class WorkerSummary:
     budget_saturation_count: int = 0
     tool_error_count: int = 0
     sample_tool_errors: list[str] = field(default_factory=list)
+    compaction_prompt_tokens: int = 0
+    compaction_completion_tokens: int = 0
+    compaction_reasoning_tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -65,17 +68,16 @@ class TrajectoryWriter:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
-    def record(self, event: dict[str, Any]) -> None:
+    def record(self, event: dict[str, Any], *, flush: bool | None = None) -> None:
         payload = dict(event)
         payload.setdefault("ts", datetime.now(timezone.utc).isoformat())
-        line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
         self._fh.write(f"{line}\n")
-        if self.flush_each_turn:
+        if self.flush_each_turn if flush is None else bool(flush):
             self._fh.flush()
 
     def close(self) -> None:
         if not self._fh.closed:
-            self._fh.flush()
             self._fh.close()
 
 
@@ -106,19 +108,29 @@ def _empty_bucket() -> dict[str, Any]:
         "schema_retries": 0,
         "tool_error_count": 0,
         "sample_tool_errors": [],
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "compaction_prompt_tokens": 0,
+        "compaction_completion_tokens": 0,
+        "compaction_reasoning_tokens": 0,
         "_seen_errors": set(),
     }
 
 
-def _record_error(bucket: dict[str, Any], raw_err: Any) -> None:
+def _record_error(target: dict[str, Any] | WorkerSummary, raw_err: Any) -> None:
     text = str(raw_err).strip()
     if not text:
         return
     truncated = text[:_MAX_ERROR_CHARS]
-    seen: set[str] = bucket["_seen_errors"]
-    if truncated not in seen and len(bucket["sample_tool_errors"]) < _MAX_SAMPLE_ERRORS:
+    if isinstance(target, WorkerSummary):
+        errors = target.sample_tool_errors
+        if truncated not in errors and len(errors) < _MAX_SAMPLE_ERRORS:
+            errors.append(truncated)
+        return
+    seen: set[str] = target["_seen_errors"]
+    if truncated not in seen and len(target["sample_tool_errors"]) < _MAX_SAMPLE_ERRORS:
         seen.add(truncated)
-        bucket["sample_tool_errors"].append(truncated)
+        target["sample_tool_errors"].append(truncated)
 
 
 def _ingest_worker(bucket: dict[str, Any], worker: dict[str, Any]) -> None:
@@ -135,7 +147,8 @@ def _ingest_worker(bucket: dict[str, Any], worker: dict[str, Any]) -> None:
         turn_list = []
 
     raw_rt = worker.get("reasoning_tokens")
-    if isinstance(raw_rt, list):
+    has_worker_rt = isinstance(raw_rt, list) and len(raw_rt) > 0
+    if has_worker_rt:
         bucket["reasoning_tokens"].extend(int(x) for x in raw_rt)
 
     turn_sat = 0
@@ -147,8 +160,10 @@ def _ingest_worker(bucket: dict[str, Any], worker: dict[str, Any]) -> None:
     for t in turn_list:
         if not isinstance(t, dict):
             continue
-        if "reasoning_tokens" in t and t["reasoning_tokens"] is not None:
+        if not has_worker_rt and "reasoning_tokens" in t and t["reasoning_tokens"] is not None:
             bucket["reasoning_tokens"].append(int(t["reasoning_tokens"]))
+        bucket["prompt_tokens"] += int(t.get("prompt_tokens") or 0)
+        bucket["completion_tokens"] += int(t.get("completion_tokens") or 0)
         if t.get("budget_saturated"):
             turn_sat += 1
         if t.get("context_edited"):
@@ -167,6 +182,9 @@ def _ingest_worker(bucket: dict[str, Any], worker: dict[str, Any]) -> None:
     bucket["arg_norm_count"] += int(worker.get("arg_norm_count") or turn_norm)
     bucket["schema_retries"] += int(worker.get("schema_retries") or turn_retry)
     bucket["tool_error_count"] += int(worker.get("tool_error_count") or turn_err)
+    bucket["compaction_prompt_tokens"] += int(worker.get("compaction_prompt_tokens") or 0)
+    bucket["compaction_completion_tokens"] += int(worker.get("compaction_completion_tokens") or 0)
+    bucket["compaction_reasoning_tokens"] += int(worker.get("compaction_reasoning_tokens") or 0)
 
     for err in worker.get("sample_tool_errors") or []:
         _record_error(bucket, err)
@@ -195,6 +213,11 @@ def _finalize_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
         "schema_retries": bucket["schema_retries"],
         "tool_error_count": bucket["tool_error_count"],
         "sample_tool_errors": list(bucket["sample_tool_errors"]),
+        "compaction_prompt_tokens": bucket["compaction_prompt_tokens"],
+        "compaction_completion_tokens": bucket["compaction_completion_tokens"],
+        "compaction_reasoning_tokens": bucket["compaction_reasoning_tokens"],
+        "prompt_tokens": bucket["prompt_tokens"] + bucket["compaction_prompt_tokens"],
+        "completion_tokens": bucket["completion_tokens"] + bucket["compaction_completion_tokens"],
     }
 
 

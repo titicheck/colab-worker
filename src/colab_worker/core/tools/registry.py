@@ -11,6 +11,7 @@ from typing import Any, Literal
 from colab_worker.core.schema import (
     format_retry_diagnostic,
     normalize_arguments,
+    parse_json_strict,
     strip_code_fence,
     validate_arguments,
 )
@@ -178,10 +179,6 @@ class ToolRegistry:
         eager_specs, _ = self._partition_tools()
         return [spec.name for spec in eager_specs]
 
-    def lazy_tool_names(self) -> list[str]:
-        """Return names of lazy permission-eligible tools not yet enabled."""
-        return [spec.name for spec in self._unenabled_lazy_specs()]
-
     def active_tool_names(self) -> list[str]:
         """Return names of all currently callable tools (excluding discovery helpers)."""
         eager_specs, lazy_specs = self._partition_tools()
@@ -261,63 +258,79 @@ class ToolRegistry:
 
     async def call(self, name: str, raw_args: dict[str, Any] | str) -> ToolCallResult:
         """Normalize, validate, and invoke a registered tool by name."""
-        if isinstance(raw_args, str):
-            cleaned = strip_code_fence(raw_args)
-            if not cleaned:
-                args: Any = {}
-            else:
-                try:
-                    args = json.loads(cleaned)
-                except json.JSONDecodeError as exc:
-                    msg = f"Invalid JSON arguments for tool '{name}': {exc}"
-                    return ToolCallResult(output=msg, is_error=True, norm_count=0, error_message=msg)
-        else:
-            args = raw_args
-
-        if not isinstance(args, dict):
-            msg = f"Tool '{name}' arguments must be a JSON object, got {type(args).__name__}."
-            return ToolCallResult(output=msg, is_error=True, norm_count=0, error_message=msg)
-
-        spec: ToolSpec | None = None
-        if name in _DISCOVERY_TOOL_NAMES:
-            if self._unenabled_lazy_specs():
-                spec = self._discovery_specs[name]
-            else:
-                msg = f"Unknown tool '{name}' (no lazy-loaded tools are pending discovery)."
-                return ToolCallResult(output=msg, is_error=True, norm_count=0, error_message=msg)
-        else:
-            candidate = self._tools.get(name)
-            if candidate is None:
-                msg = f"Unknown tool: '{name}'."
-                return ToolCallResult(output=msg, is_error=True, norm_count=0, error_message=msg)
-            if self.permission_mode not in candidate.allowed_modes:
-                msg = f"Tool '{name}' is not permitted in '{self.permission_mode}' mode."
-                return ToolCallResult(output=msg, is_error=True, norm_count=0, error_message=msg)
-            _, lazy_specs = self._partition_tools()
-            lazy_names = {s.name for s in lazy_specs}
-            if name in lazy_names and name not in self._enabled_lazy:
-                msg = (
-                    f"Tool '{name}' is lazy-loaded and not currently enabled. "
-                    f"Call {ENABLE_TOOLS_NAME}(names=['{name}']) (or batch multiple tool names) first."
-                )
-                return ToolCallResult(output=msg, is_error=True, norm_count=0, error_message=msg)
-            spec = candidate
-
-        normalized, norm_count = normalize_arguments(args, spec.parameters)
-        errors = validate_arguments(normalized, spec.parameters)
-        if errors:
-            msg = format_retry_diagnostic(errors)
-            return ToolCallResult(
-                output=msg,
-                is_error=True,
-                norm_count=norm_count,
-                error_message=msg,
-            )
-
+        norm_count = 0
         try:
+            if isinstance(raw_args, str):
+                cleaned = strip_code_fence(raw_args)
+                if not cleaned:
+                    args: Any = {}
+                else:
+                    try:
+                        args = parse_json_strict(cleaned)
+                    except json.JSONDecodeError as exc:
+                        msg = f"Invalid JSON arguments for tool '{name}': {exc}"
+                        return ToolCallResult(output=msg, is_error=True, norm_count=0, error_message=msg)
+            else:
+                args = raw_args
+
+            if not isinstance(args, dict):
+                msg = f"Tool '{name}' arguments must be a JSON object, got {type(args).__name__}."
+                return ToolCallResult(output=msg, is_error=True, norm_count=0, error_message=msg)
+
+            spec: ToolSpec | None = None
+            if name in _DISCOVERY_TOOL_NAMES:
+                if self._unenabled_lazy_specs():
+                    spec = self._discovery_specs[name]
+                else:
+                    msg = f"Unknown tool '{name}' (no lazy-loaded tools are pending discovery)."
+                    return ToolCallResult(output=msg, is_error=True, norm_count=0, error_message=msg)
+            else:
+                candidate = self._tools.get(name)
+                if candidate is None:
+                    msg = f"Unknown tool: '{name}'."
+                    return ToolCallResult(output=msg, is_error=True, norm_count=0, error_message=msg)
+                if self.permission_mode not in candidate.allowed_modes:
+                    msg = f"Tool '{name}' is not permitted in '{self.permission_mode}' mode."
+                    return ToolCallResult(output=msg, is_error=True, norm_count=0, error_message=msg)
+                _, lazy_specs = self._partition_tools()
+                lazy_names = {s.name for s in lazy_specs}
+                if name in lazy_names and name not in self._enabled_lazy:
+                    msg = (
+                        f"Tool '{name}' is lazy-loaded and not currently enabled. "
+                        f"Call {ENABLE_TOOLS_NAME}(names=['{name}']) (or batch multiple tool names) first."
+                    )
+                    return ToolCallResult(output=msg, is_error=True, norm_count=0, error_message=msg)
+                spec = candidate
+
+            normalized, norm_count = normalize_arguments(args, spec.parameters)
+            errors = validate_arguments(normalized, spec.parameters)
+            if errors:
+                msg = format_retry_diagnostic(errors)
+                return ToolCallResult(
+                    output=msg,
+                    is_error=True,
+                    norm_count=norm_count,
+                    error_message=msg,
+                )
+
             result = spec.handler(**normalized)
             if inspect.isawaitable(result):
                 result = await result
+
+            if isinstance(result, ToolCallResult):
+                return ToolCallResult(
+                    output=result.output,
+                    is_error=result.is_error,
+                    norm_count=norm_count + result.norm_count,
+                    error_message=result.error_message,
+                )
+            if isinstance(result, str):
+                return ToolCallResult(output=result, is_error=False, norm_count=norm_count)
+            return ToolCallResult(
+                output=json.dumps(result, ensure_ascii=False),
+                is_error=False,
+                norm_count=norm_count,
+            )
         except Exception as exc:
             msg = f"{type(exc).__name__}: {exc}"
             return ToolCallResult(
@@ -326,18 +339,3 @@ class ToolRegistry:
                 norm_count=norm_count,
                 error_message=msg,
             )
-
-        if isinstance(result, ToolCallResult):
-            return ToolCallResult(
-                output=result.output,
-                is_error=result.is_error,
-                norm_count=norm_count + result.norm_count,
-                error_message=result.error_message,
-            )
-        if isinstance(result, str):
-            return ToolCallResult(output=result, is_error=False, norm_count=norm_count)
-        return ToolCallResult(
-            output=json.dumps(result, ensure_ascii=False),
-            is_error=False,
-            norm_count=norm_count,
-        )

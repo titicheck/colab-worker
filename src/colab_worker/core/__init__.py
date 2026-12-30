@@ -18,7 +18,6 @@ from colab_worker.core.context import (
     ContextPolicy,
     TokenEstimator,
     build_compaction_summary_messages,
-    compact_messages,
     compact_messages_async,
     compute_watermarks,
 )
@@ -89,7 +88,6 @@ __all__ = [
     "WorkerSummary",
     "build_compaction_summary_messages",
     "clamp_budgets",
-    "compact_messages",
     "compact_messages_async",
     "compute_watermarks",
     "format_retry_diagnostic",

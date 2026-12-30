@@ -9,7 +9,6 @@ from colab_worker.mechanisms.dispatch import (
 from colab_worker.mechanisms.jobs import (
     JobContext,
     JobHandle,
-    JobManager,
     JobRuntime,
     MechanismOutcome,
     MechanismSpec,
@@ -32,7 +31,6 @@ __all__ = [
     "DispatchResult",
     "JobContext",
     "JobHandle",
-    "JobManager",
     "JobRuntime",
     "MechanismOutcome",
     "MechanismSpec",

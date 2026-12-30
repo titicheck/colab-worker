@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import ctypes
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Literal, NoReturn
+from typing import Any, Literal, NamedTuple, NoReturn
 
 from colab_worker.core.tools.registry import (
     ALL_PERMISSION_MODES,
@@ -38,43 +42,179 @@ MAX_BASH_OUTPUT_BYTES = 16384  # [VERIFIED] — see docs/research/02-live-calibr
 ALLOWED_GIT_SUBCOMMANDS: frozenset[str] = frozenset(
     {"status", "log", "diff", "show", "ls-files", "rev-parse", "branch", "grep"}
 )
-DISALLOWED_GIT_FLAGS: frozenset[str] = frozenset(
-    {"-c", "--output", "--ext-diff", "--textconv", "--upload-pack", "--exec"}
-)
-DISALLOWED_GIT_BRANCH_FLAGS: frozenset[str] = frozenset(
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
     {
-        "-d",
-        "-D",
-        "-m",
-        "-M",
-        "-c",
-        "-C",
-        "-f",
-        "--delete",
-        "--move",
-        "--copy",
-        "--force",
-        "--set-upstream-to",
-        "--unset-upstream",
-        "--edit-description",
-        "--create-reflog",
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "CONIN$",
+        "CONOUT$",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
     }
 )
-_DISALLOWED_GIT_GLOBAL_FLAGS: frozenset[str] = frozenset(
-    {"-C", "--git-dir", "--work-tree", "--exec-path", "--namespace", "--config-env"}
-)
-_STRIPPED_GIT_ENV_VARS: tuple[str, ...] = (
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_COMMON_DIR",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
+_MAX_BATCH_SEARCH_QUERIES = 32
+_READONLY_GIT_FLAGS: dict[str, tuple[frozenset[str], frozenset[str], frozenset[str]]] = {
+    # subcommand -> (boolean_flags, value_flags, eq_value_flags)
+    "status": (
+        frozenset(
+            {
+                "-s", "--short", "-b", "--branch", "--porcelain", "-z",
+                "-v", "--verbose", "--long", "--show-stash", "--ignored",
+                "--ahead-behind", "--no-ahead-behind", "--renames", "--no-renames",
+                "--no-optional-locks",
+            }
+        ),
+        frozenset(),
+        frozenset({"--porcelain", "--untracked-files", "--ignored", "--ignore-submodules"}),
+    ),
+    "diff": (
+        frozenset(
+            {
+                "--cached", "--staged", "--stat", "--numstat", "--shortstat", "--summary",
+                "--name-only", "--name-status", "--check", "--patch", "-p", "--no-patch",
+                "-s", "--raw", "--binary", "--minimal", "--patience", "--histogram",
+                "--ignore-all-space", "-w", "--ignore-space-change", "-b",
+                "--ignore-space-at-eol", "--ignore-blank-lines", "--no-color",
+                "--no-ext-diff", "--no-textconv", "--no-renames", "-M", "--find-renames",
+                "-C", "--find-copies", "--compact-summary", "--dirstat", "--exit-code",
+                "--quiet", "-q", "-R", "--full-index", "--abbrev",
+            }
+        ),
+        frozenset({"-U", "--unified", "-S", "-G"}),
+        frozenset(
+            {
+                "--stat", "--unified", "--diff-filter", "--word-diff", "--color",
+                "--find-renames", "--find-copies", "--dirstat", "--abbrev",
+                "--src-prefix", "--dst-prefix", "--inter-hunk-context",
+            }
+        ),
+    ),
+    "log": (
+        frozenset(
+            {
+                "--oneline", "--stat", "--numstat", "--shortstat", "--summary",
+                "--name-only", "--name-status", "--patch", "-p", "--no-patch", "-s",
+                "--graph", "--decorate", "--no-decorate", "--all", "--branches",
+                "--tags", "--remotes", "--first-parent", "--merges", "--no-merges",
+                "--reverse", "--date-order", "--topo-order", "--author-date-order",
+                "--abbrev-commit", "--no-abbrev-commit", "--follow", "--no-color",
+                "--no-ext-diff", "--no-textconv", "--full-history",
+                "--simplify-by-decoration", "--left-right", "--cherry-pick",
+                "--cherry-mark", "--boundary", "--relative-date", "-v", "--verbose", "--raw",
+            }
+        ),
+        frozenset(
+            {
+                "-n", "--max-count", "--skip", "--since", "--after", "--until", "--before",
+                "--author", "--committer", "--grep", "--format", "--pretty", "--date",
+                "-U", "--unified", "-S", "-G", "--encoding",
+            }
+        ),
+        frozenset(
+            {
+                "--max-count", "--skip", "--since", "--after", "--until", "--before",
+                "--author", "--committer", "--grep", "--format", "--pretty", "--date",
+                "--decorate", "--color", "--diff-filter", "--unified", "--abbrev", "--encoding",
+            }
+        ),
+    ),
+    "show": (
+        frozenset(
+            {
+                "--stat", "--numstat", "--shortstat", "--summary", "--name-only",
+                "--name-status", "--patch", "-p", "--no-patch", "-s", "--oneline",
+                "--no-color", "--no-ext-diff", "--no-textconv", "--abbrev-commit",
+                "--binary", "--raw", "--compact-summary", "--ignore-all-space", "-w",
+                "--ignore-space-change", "-b", "--quiet", "-q",
+            }
+        ),
+        frozenset({"--format", "--pretty", "--date", "-U", "--unified", "--encoding"}),
+        frozenset({"--format", "--pretty", "--date", "--color", "--unified", "--abbrev", "--encoding"}),
+    ),
+    "rev-parse": (
+        frozenset(
+            {
+                "--short", "--abbrev-ref", "--symbolic", "--symbolic-full-name",
+                "--show-toplevel", "--show-superproject-working-tree", "--show-prefix",
+                "--is-inside-work-tree", "--is-inside-git-dir", "--is-bare-repository",
+                "--verify", "--quiet", "-q", "--all", "--branches", "--tags",
+                "--remotes", "--heads",
+            }
+        ),
+        frozenset(),
+        frozenset({"--short", "--abbrev-ref"}),
+    ),
+    "branch": (
+        frozenset(
+            {
+                "-l", "--list", "-a", "--all", "-r", "--remotes",
+                "-v", "-vv", "--verbose", "--show-current", "--no-color",
+                "--abbrev", "--no-abbrev", "--column", "--no-column",
+            }
+        ),
+        frozenset({"--sort", "--format", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}),
+        frozenset(
+            {
+                "--sort", "--format", "--color", "--abbrev",
+                "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
+            }
+        ),
+    ),
+    "ls-files": (
+        frozenset(
+            {
+                "-c", "--cached", "-d", "--deleted", "-m", "--modified", "-o", "--others",
+                "-i", "--ignored", "-s", "--stage", "-u", "--unmerged", "-k", "--killed",
+                "-z", "-t", "-v", "--exclude-standard", "--full-name", "--error-unmatch",
+                "--directory", "--no-empty-directory", "--deduplicate",
+            }
+        ),
+        frozenset(),
+        frozenset({"--exclude"}),
+    ),
+    "grep": (
+        frozenset(
+            {
+                "-n", "--line-number", "-i", "--ignore-case", "-w", "--word-regexp",
+                "-v", "--invert-match", "-l", "--files-with-matches",
+                "-L", "--files-without-match", "-c", "--count",
+                "-E", "--extended-regexp", "-F", "--fixed-strings",
+                "-G", "--basic-regexp", "-P", "--perl-regexp", "-I", "-h", "-H",
+                "--no-filename", "--with-filename", "--heading", "--no-heading",
+                "--full-name", "--only-matching", "-o", "--untracked", "--cached",
+                "--break", "--no-color", "--quiet", "-q", "-z", "--null",
+                "--show-function", "-p", "--function-context", "-W",
+            }
+        ),
+        frozenset({"-e", "--regexp", "-m", "--max-count", "-A", "--after-context", "-B", "--before-context", "-C", "--context"}),
+        frozenset({"--regexp", "--max-count", "--after-context", "--before-context", "--context", "--color"}),
+    ),
+}
+_ALLOWED_GIT_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TZ",
+    }
 )
 _SHELL_METACHAR_TOKENS: tuple[str, ...] = (";", "|", "&", ">", "<", "`", "$(", "\n", "\r")
-_BRANCH_DISALLOWED_SHORT_CHARS: frozenset[str] = frozenset({"d", "D", "m", "M", "c", "C", "f"})
 
 
 def _is_within_root(target_real: str, root_real: str) -> bool:
@@ -108,15 +248,45 @@ class PathJail:
             )
         raise PermissionError(f"Path outside allowed roots: '{raw_path}'.")
 
+    def _validate_windows_segments(self, raw_path: str, segments: Sequence[str]) -> None:
+        for seg in segments:
+            if seg in ("", ".", ".."):
+                continue
+            if seg.endswith(".") or seg.endswith(" "):
+                raise PermissionError(
+                    f"Invalid Windows path segment (trailing dot or space): '{raw_path}'."
+                )
+            stem = seg.split(".", 1)[0].rstrip(" ").upper()
+            if stem in _WINDOWS_RESERVED_NAMES:
+                raise PermissionError(f"Reserved Windows device name disallowed: '{raw_path}'.")
+
+    def _validate_windows_post_resolve(self, raw_path: str, target_real: str) -> None:
+        for root in self.allowed_roots:
+            if _is_within_root(target_real, root):
+                if os.path.normcase(target_real) != os.path.normcase(root):
+                    rel = os.path.relpath(target_real, root)
+                    self._validate_windows_segments(raw_path, re.split(r"[/\\]", rel))
+                return
+
     def resolve(self, raw_path: str | Path, *, prefer_existing: bool = True) -> Path:
         """Resolve a relative or absolute path strictly inside ``allowed_roots``."""
         raw_str = str(raw_path)
+
+        if os.name == "nt":
+            drv, tail = os.path.splitdrive(raw_str)
+            if drv and not tail.startswith(("\\", "/")):
+                raise PermissionError(f"Drive-relative path disallowed: '{raw_str}'.")
+            if ":" in tail:
+                raise PermissionError(f"NTFS alternate data stream path disallowed: '{raw_str}'.")
+            self._validate_windows_segments(raw_str, re.split(r"[/\\]", tail))
 
         # Explicitly check leading '/' / '\\' before Path.is_absolute(), because on Windows
         # paths like '/AGENTS.md' report is_absolute() == False (drive-relative).
         if raw_str.startswith("/") or raw_str.startswith("\\") or Path(raw_str).is_absolute():
             candidate_real = os.path.realpath(raw_str)
             if self._is_allowed(candidate_real):
+                if os.name == "nt":
+                    self._validate_windows_post_resolve(raw_str, candidate_real)
                 return Path(candidate_real)
             self._reject(raw_str)
 
@@ -124,11 +294,15 @@ class PathJail:
             for root in self.allowed_roots:
                 candidate_real = os.path.realpath(os.path.join(root, raw_str))
                 if self._is_allowed(candidate_real) and os.path.exists(candidate_real):
+                    if os.name == "nt":
+                        self._validate_windows_post_resolve(raw_str, candidate_real)
                     return Path(candidate_real)
 
         fallback_real = os.path.realpath(os.path.join(self.allowed_roots[0], raw_str))
         if not self._is_allowed(fallback_real):
             self._reject(raw_str)
+        if os.name == "nt":
+            self._validate_windows_post_resolve(raw_str, fallback_real)
         return Path(fallback_real)
 
     def root_for(self, target: Path) -> Path:
@@ -140,12 +314,25 @@ class PathJail:
         return Path(self.allowed_roots[0])
 
 
-def build_sanitized_git_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return a copy of the environment stripped of repo-escaping git variables."""
+def build_sanitized_git_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    ceiling_dir: str | Path | None = None,
+) -> dict[str, str]:
+    """Return a minimal positive-allowlist environment sealed for read-only git."""
     source = os.environ if base_env is None else base_env
-    stripped_upper = {name.upper() for name in _STRIPPED_GIT_ENV_VARS}
-    env = {k: v for k, v in source.items() if k.upper() not in stripped_upper}
+    env = {k: v for k, v in source.items() if k.upper() in _ALLOWED_GIT_ENV_VARS}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_ATTR_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_PAGER"] = "cat"
+    env["PAGER"] = "cat"
+    env["GIT_EDITOR"] = ":"
+    env["GIT_SEQUENCE_EDITOR"] = ":"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    if ceiling_dir is not None:
+        env["GIT_CEILING_DIRECTORIES"] = str(ceiling_dir)
     return env
 
 
@@ -183,21 +370,59 @@ def _split_raw_tokens(text: str) -> list[str]:
     return tokens
 
 
-def _check_disallowed_git_flag(token: str) -> None:
-    if token in DISALLOWED_GIT_FLAGS or token in _DISALLOWED_GIT_GLOBAL_FLAGS:
-        hint = " Pass 'cwd' instead of 'git -C'." if token == "-C" else ""
-        raise PermissionError(f"Disallowed git flag: '{token}'.{hint}")
-    if token.startswith("-c") and len(token) > 2:
-        raise PermissionError(f"Disallowed git flag: '{token}'.")
-    if token.startswith("-C") and len(token) > 2:
-        raise PermissionError(f"Disallowed git flag: '{token}'.")
-    for flag in DISALLOWED_GIT_FLAGS | _DISALLOWED_GIT_GLOBAL_FLAGS:
-        if flag.startswith("--") and token.startswith(flag + "="):
-            raise PermissionError(f"Disallowed git flag: '{token}'.")
+def _guard_git_path_token(
+    tok: str,
+    *,
+    cwd: Path | None = None,
+    read_jail: PathJail | None = None,
+) -> None:
+    if not tok:
+        return
+    if re.search(r"(?:^|[:/\\])\.\.(?:$|[/\\])", tok):
+        raise PermissionError(f"Parent traversal path segment disallowed in read_only git: '{tok}'.")
+    if ".." in tok:
+        for operand in re.split(r"\.\.\.|\.\.", tok):
+            if operand:
+                _guard_git_path_token(operand, cwd=cwd, read_jail=read_jail)
+        return
+    if tok.startswith(":"):
+        raise PermissionError(f"Git pathspec magic/prefix disallowed in read_only git: '{tok}'.")
+    if tok.startswith("/") or tok.startswith("\\"):
+        raise PermissionError(f"Absolute path outside workspace disallowed in read_only git: '{tok}'.")
+    if _WINDOWS_DRIVE_RE.match(tok):
+        raise PermissionError(f"Drive-prefixed path disallowed in read_only git: '{tok}'.")
+    if ":" in tok:
+        colon_idx = tok.find(":")
+        path_part = tok[colon_idx + 1 :]
+        if (
+            path_part.startswith("/")
+            or path_part.startswith("\\")
+            or _WINDOWS_DRIVE_RE.match(path_part)
+            or ".." in re.split(r"[/\\]", path_part)
+        ):
+            raise PermissionError(
+                f"Traversal or absolute path inside revision spec disallowed in read_only git: '{tok}'."
+            )
+        if path_part and cwd is not None and read_jail is not None:
+            candidate_real = os.path.realpath(os.path.join(str(cwd), path_part))
+            if not read_jail._is_allowed(candidate_real):
+                raise PermissionError(
+                    f"Path inside revision spec escapes allowed roots in read_only git: '{tok}'."
+                )
+        return
+    if cwd is not None and read_jail is not None:
+        candidate_real = os.path.realpath(os.path.join(str(cwd), tok))
+        if not read_jail._is_allowed(candidate_real):
+            raise PermissionError(f"Path escapes allowed roots in read_only git: '{tok}'.")
 
 
-def validate_readonly_git_argv(argv: list[str]) -> list[str]:
-    """Validate that ``argv`` is a safe read-only git invocation."""
+def validate_readonly_git_argv(
+    argv: list[str],
+    *,
+    cwd: Path | None = None,
+    read_jail: PathJail | None = None,
+) -> list[str]:
+    """Validate that ``argv`` is a safe read-only git invocation against closed-world allowlists."""
     if not argv or argv[0] != "git":
         raise PermissionError(
             "Only bare read-only 'git' commands are permitted in read_only mode "
@@ -208,11 +433,11 @@ def validate_readonly_git_argv(argv: list[str]) -> list[str]:
     idx = 1
     while idx < len(argv) and argv[idx].startswith("-"):
         tok = argv[idx]
-        _check_disallowed_git_flag(tok)
         if tok == "--no-pager":
             idx += 1
             continue
-        raise PermissionError(f"Disallowed global git option before subcommand: '{tok}'.")
+        hint = " Pass 'cwd' instead of 'git -C'." if tok == "-C" or tok.startswith("-C") else ""
+        raise PermissionError(f"Disallowed global git option before subcommand: '{tok}'.{hint}")
 
     if idx >= len(argv):
         raise PermissionError("Missing git subcommand.")
@@ -224,24 +449,77 @@ def validate_readonly_git_argv(argv: list[str]) -> list[str]:
             f"Allowed: {sorted(ALLOWED_GIT_SUBCOMMANDS)}."
         )
 
+    bool_flags, value_flags, eq_value_flags = _READONLY_GIT_FLAGS[subcmd]
     after_double_dash = False
-    for tok in argv[idx + 1 :]:
+    has_branch_list = False
+    has_branch_positional = False
+    has_grep_pattern = False
+    guarded_pre_dd = subcmd in ("diff", "status", "ls-files", "log", "show", "rev-parse")
+
+    pos = idx + 1
+    while pos < len(argv):
+        tok = argv[pos]
+        pos += 1
         if after_double_dash:
+            _guard_git_path_token(tok, cwd=cwd, read_jail=read_jail)
             continue
         if tok == "--":
             after_double_dash = True
             continue
-        if tok.startswith("-"):
-            _check_disallowed_git_flag(tok)
-            if subcmd == "branch":
-                if tok in DISALLOWED_GIT_BRANCH_FLAGS:
-                    raise PermissionError(f"Disallowed mutating git branch flag: '{tok}'.")
-                for flag in DISALLOWED_GIT_BRANCH_FLAGS:
-                    if flag.startswith("--") and tok.startswith(flag + "="):
-                        raise PermissionError(f"Disallowed mutating git branch flag: '{tok}'.")
-                if not tok.startswith("--") and len(tok) > 1:
-                    if any(ch in _BRANCH_DISALLOWED_SHORT_CHARS for ch in tok[1:]):
-                        raise PermissionError(f"Disallowed mutating git branch flag: '{tok}'.")
+        if tok.startswith("-") and tok != "-":
+            if tok.startswith("--"):
+                if "=" in tok:
+                    flag_name = tok.split("=", 1)[0]
+                    if flag_name not in value_flags and flag_name not in eq_value_flags:
+                        raise PermissionError(f"Disallowed git flag: '{tok}'.")
+                    if subcmd == "grep" and flag_name == "--regexp":
+                        has_grep_pattern = True
+                elif tok in bool_flags or tok in eq_value_flags:
+                    if subcmd == "branch" and tok == "--list":
+                        has_branch_list = True
+                elif tok in value_flags:
+                    if pos >= len(argv):
+                        raise PermissionError(f"Missing value for git flag '{tok}'.")
+                    pos += 1
+                    if subcmd == "grep" and tok == "--regexp":
+                        has_grep_pattern = True
+                else:
+                    raise PermissionError(f"Disallowed git flag: '{tok}'.")
+            else:
+                if tok in bool_flags:
+                    if subcmd == "branch" and tok == "-l":
+                        has_branch_list = True
+                elif tok in value_flags:
+                    if pos >= len(argv):
+                        raise PermissionError(f"Missing value for git flag '{tok}'.")
+                    pos += 1
+                    if subcmd == "grep" and tok == "-e":
+                        has_grep_pattern = True
+                elif len(tok) > 2 and tok[:2] in value_flags:
+                    if subcmd == "grep" and tok[:2] == "-e":
+                        has_grep_pattern = True
+                elif len(tok) > 2 and all(f"-{ch}" in bool_flags for ch in tok[1:]):
+                    if subcmd == "branch" and "l" in tok[1:]:
+                        has_branch_list = True
+                else:
+                    raise PermissionError(f"Disallowed git flag: '{tok}'.")
+            continue
+
+        # Positional argument before '--'.
+        if subcmd == "branch":
+            has_branch_positional = True
+        elif subcmd == "grep":
+            if not has_grep_pattern:
+                has_grep_pattern = True  # Exempt regex pattern argument from path guard.
+            else:
+                _guard_git_path_token(tok, cwd=cwd, read_jail=read_jail)
+        elif guarded_pre_dd:
+            _guard_git_path_token(tok, cwd=cwd, read_jail=read_jail)
+
+    if subcmd == "branch" and has_branch_positional and not has_branch_list:
+        raise PermissionError(
+            "Positional arguments to 'git branch' are disallowed without --list/-l in read_only mode."
+        )
 
     return list(argv)
 
@@ -259,10 +537,20 @@ def _truncate_head_tail_bytes(data: bytes, max_bytes: int) -> str:
     return head_text + marker + tail_text
 
 
-def _truncate_search_text(text: str, max_bytes: int) -> str:
+def _truncate_search_text(
+    text: str,
+    max_bytes: int,
+    *,
+    truncated: bool = False,
+    raw_bytes: int | None = None,
+) -> str:
     encoded = text.encode("utf-8", errors="replace")
-    if len(encoded) <= max_bytes:
+    total_bytes = max(raw_bytes, len(encoded)) if raw_bytes is not None else len(encoded)
+    if not truncated and len(encoded) <= max_bytes:
         return text
+    if len(encoded) <= max_bytes:
+        footer = f"\n... [truncated output: {total_bytes} bytes exceeded cap {max_bytes} bytes]"
+        return text + footer
     lines = text.splitlines()
     kept: list[str] = []
     used = 0
@@ -275,21 +563,212 @@ def _truncate_search_text(text: str, max_bytes: int) -> str:
             break
         kept.append(line)
         used += line_bytes
-    footer = f"\n... [truncated output: {len(encoded)} bytes exceeded cap {max_bytes} bytes]"
+    footer = f"\n... [truncated output: {total_bytes} bytes exceeded cap {max_bytes} bytes]"
     return "\n".join(kept) + footer
 
 
-def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
-    if os.name == "nt":
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                capture_output=True,
-                timeout=10,
-                check=False,
+_JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS = 1
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_PROCESS_SET_QUOTA = 0x0100
+_PROCESS_TERMINATE = 0x0001
+
+if os.name == "nt":
+    from ctypes import wintypes
+
+    class _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("TotalUserTime", ctypes.c_int64),
+            ("TotalKernelTime", ctypes.c_int64),
+            ("ThisPeriodTotalUserTime", ctypes.c_int64),
+            ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+            ("TotalPageFaultCount", wintypes.DWORD),
+            ("TotalProcesses", wintypes.DWORD),
+            ("ActiveProcesses", wintypes.DWORD),
+            ("TotalTerminatedProcesses", wintypes.DWORD),
+        ]
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    _KERNEL32: Any = ctypes.WinDLL("kernel32", use_last_error=True)
+    _KERNEL32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    _KERNEL32.CreateJobObjectW.restype = wintypes.HANDLE
+    _KERNEL32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    _KERNEL32.SetInformationJobObject.restype = wintypes.BOOL
+    _KERNEL32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _KERNEL32.QueryInformationJobObject.restype = wintypes.BOOL
+    _KERNEL32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _KERNEL32.TerminateJobObject.restype = wintypes.BOOL
+    _KERNEL32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _KERNEL32.AssignProcessToJobObject.restype = wintypes.BOOL
+    _KERNEL32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _KERNEL32.OpenProcess.restype = wintypes.HANDLE
+    _KERNEL32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _KERNEL32.CloseHandle.restype = wintypes.BOOL
+else:
+    _KERNEL32 = None
+
+
+class _WindowsJobHandle:
+    """Lock-protected idempotent Win32 Job Object handle with KILL_ON_JOB_CLOSE."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._handle: int | None = None
+        self._assigned = False
+        if os.name != "nt" or _KERNEL32 is None:
+            return
+        handle = _KERNEL32.CreateJobObjectW(None, None)
+        if not handle:
+            return
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = _KERNEL32.SetInformationJobObject(
+            handle,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            try:
+                _KERNEL32.CloseHandle(handle)
+            except Exception:
+                pass
+            return
+        self._handle = handle
+
+    def assign(self, pid: int) -> bool:
+        if os.name != "nt" or _KERNEL32 is None:
+            return False
+        with self._lock:
+            handle = self._handle
+            if handle is None:
+                return False
+            proc_handle = _KERNEL32.OpenProcess(
+                _PROCESS_SET_QUOTA | _PROCESS_TERMINATE,
+                False,
+                int(pid),
             )
-        except Exception:
+            if not proc_handle:
+                self._handle = None
+                try:
+                    _KERNEL32.CloseHandle(handle)
+                except Exception:
+                    pass
+                return False
+            try:
+                ok = bool(_KERNEL32.AssignProcessToJobObject(handle, proc_handle))
+            finally:
+                try:
+                    _KERNEL32.CloseHandle(proc_handle)
+                except Exception:
+                    pass
+            if not ok:
+                self._handle = None
+                try:
+                    _KERNEL32.CloseHandle(handle)
+                except Exception:
+                    pass
+                return False
+            self._assigned = True
+            return True
+
+    def close(self) -> bool:
+        """Close the Job Object handle once (thread-safe). Returns True if assigned."""
+        with self._lock:
+            handle = self._handle
+            assigned = self._assigned
+            self._handle = None
+        if handle is not None and _KERNEL32 is not None:
+            try:
+                if assigned:
+                    _KERNEL32.TerminateJobObject(handle, 1)
+                    acct = _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+                    deadline = time.monotonic() + 0.5
+                    while True:
+                        ok = bool(
+                            _KERNEL32.QueryInformationJobObject(
+                                handle,
+                                _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS,
+                                ctypes.byref(acct),
+                                ctypes.sizeof(acct),
+                                None,
+                            )
+                        )
+                        if not ok or acct.ActiveProcesses == 0:
+                            break
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.005)
+            except Exception:
+                pass
+            finally:
+                try:
+                    _KERNEL32.CloseHandle(handle)
+                except Exception:
+                    pass
+        return assigned
+
+
+def _kill_process_tree(
+    proc: subprocess.Popen[bytes],
+    job_handle: _WindowsJobHandle | None = None,
+) -> None:
+    if os.name == "nt":
+        if job_handle is not None and job_handle.close():
             pass
+        else:
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+            except Exception:
+                pass
     else:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -310,6 +789,9 @@ class ProcessTracker:
         self._lock = threading.Lock()
         self._cancelled = False
         self._active: set[subprocess.Popen[bytes]] = set()
+        self._jobs: dict[subprocess.Popen[bytes], _WindowsJobHandle] = {}
+        self._children: set[ProcessTracker] = set()
+        self._parent: ProcessTracker | None = None
 
     @property
     def is_cancelled(self) -> bool:
@@ -319,32 +801,182 @@ class ProcessTracker:
     @property
     def active_count(self) -> int:
         with self._lock:
-            return len(self._active)
+            count = len(self._active)
+            children = list(self._children)
+        return count + sum(child.active_count for child in children)
 
-    def register(self, proc: subprocess.Popen[bytes]) -> bool:
+    def child(self) -> ProcessTracker:
+        sub = ProcessTracker()
+        with self._lock:
+            if self._cancelled:
+                sub._cancelled = True
+                return sub
+            sub._parent = self
+            self._children.add(sub)
+        return sub
+
+    def detach(self) -> None:
+        with self._lock:
+            parent = self._parent
+            self._parent = None
+        if parent is not None:
+            with parent._lock:
+                parent._children.discard(self)
+
+    def register(
+        self,
+        proc: subprocess.Popen[bytes],
+        *,
+        job_handle: _WindowsJobHandle | None = None,
+    ) -> bool:
         with self._lock:
             if self._cancelled:
                 should_kill = True
             else:
                 self._active.add(proc)
+                if job_handle is not None:
+                    self._jobs[proc] = job_handle
                 should_kill = False
         if should_kill:
-            _kill_process_tree(proc)
+            _kill_process_tree(proc, job_handle)
             return False
         return True
 
     def unregister(self, proc: subprocess.Popen[bytes]) -> None:
         with self._lock:
             self._active.discard(proc)
+            self._jobs.pop(proc, None)
 
     def kill_all(self) -> int:
         with self._lock:
             self._cancelled = True
             procs = list(self._active)
             self._active.clear()
+            jobs = {p: self._jobs.pop(p, None) for p in procs}
+            children = list(self._children)
+            self._children.clear()
+        total = len(procs)
+        for child in children:
+            total += child.kill_all()
         for proc in procs:
-            _kill_process_tree(proc)
-        return len(procs)
+            _kill_process_tree(proc, jobs.get(proc))
+        return total
+
+
+_ACTIVE_PROCESS_TRACKER: contextvars.ContextVar[ProcessTracker | None] = contextvars.ContextVar(
+    "_ACTIVE_PROCESS_TRACKER",
+    default=None,
+)
+
+
+class _StreamSnapshot(NamedTuple):
+    data: bytes
+    raw_total: int
+    truncated: bool
+
+
+async def _run_subprocess_async(
+    args: list[str] | str,
+    *,
+    cwd: Path,
+    timeout_s: float,
+    env: Mapping[str, str] | None = None,
+    shell: bool = False,
+    tracker: ProcessTracker | None = None,
+    max_capture_bytes: int = MAX_BASH_OUTPUT_BYTES,
+    capture_mode: Literal["head_tail", "head"] = "head_tail",
+) -> tuple[int, _StreamSnapshot, _StreamSnapshot, bool]:
+    parent = _ACTIVE_PROCESS_TRACKER.get() or tracker
+    call_tracker = parent.child() if parent is not None else ProcessTracker()
+    try:
+        return await asyncio.to_thread(
+            _run_subprocess_sync,
+            args,
+            cwd=cwd,
+            timeout_s=timeout_s,
+            env=env,
+            shell=shell,
+            tracker=call_tracker,
+            max_capture_bytes=max_capture_bytes,
+            capture_mode=capture_mode,
+        )
+    except BaseException:
+        call_tracker.kill_all()
+        raise
+    finally:
+        call_tracker.detach()
+
+
+class _StreamCapture:
+    """Thread-safe incremental bounded stream capture (head or head_tail)."""
+
+    def __init__(self, max_bytes: int, capture_mode: Literal["head_tail", "head"]) -> None:
+        self._cap = max(1, max_bytes)
+        self._mode = capture_mode
+        self._lock = threading.Lock()
+        self._head = bytearray()
+        self._tail = bytearray()
+        self._total = 0
+        self._head_cap = self._cap // 2
+        self._tail_cap = self._cap - self._head_cap
+
+    def feed(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        with self._lock:
+            if self._mode == "head":
+                limit = self._cap
+                if len(self._head) < limit:
+                    need = limit - len(self._head)
+                    self._head.extend(chunk[:need])
+                self._total += len(chunk)
+                return
+            self._total += len(chunk)
+            if len(self._head) < self._head_cap:
+                take = min(len(chunk), self._head_cap - len(self._head))
+                self._head.extend(chunk[:take])
+                rest = chunk[take:]
+            else:
+                rest = chunk
+            if rest and self._tail_cap > 0:
+                if len(rest) >= self._tail_cap:
+                    self._tail = bytearray(rest[-self._tail_cap:])
+                else:
+                    overflow = len(self._tail) + len(rest) - self._tail_cap
+                    if overflow > 0:
+                        del self._tail[:overflow]
+                    self._tail.extend(rest)
+
+    def snapshot(self) -> _StreamSnapshot:
+        with self._lock:
+            if self._mode == "head":
+                return _StreamSnapshot(
+                    data=bytes(self._head),
+                    raw_total=self._total,
+                    truncated=self._total > self._cap,
+                )
+            return _StreamSnapshot(
+                data=bytes(self._head) + bytes(self._tail),
+                raw_total=self._total,
+                truncated=self._total > self._cap,
+            )
+
+
+def _drain_stream_bounded(stream: Any, capture: _StreamCapture) -> None:
+    read_fn = getattr(stream, "read1", stream.read)
+    try:
+        while True:
+            chunk = read_fn(8192)
+            if not chunk:
+                break
+            capture.feed(chunk)
+    except Exception:
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
 
 
 def _run_subprocess_sync(
@@ -355,9 +987,16 @@ def _run_subprocess_sync(
     env: Mapping[str, str] | None = None,
     shell: bool = False,
     tracker: ProcessTracker | None = None,
-) -> tuple[int, bytes, bytes, bool]:
+    max_capture_bytes: int = MAX_BASH_OUTPUT_BYTES,
+    capture_mode: Literal["head_tail", "head"] = "head_tail",
+) -> tuple[int, _StreamSnapshot, _StreamSnapshot, bool]:
     if tracker is not None and tracker.is_cancelled:
-        return -1, b"", b"Process cancelled.", False
+        return (
+            -1,
+            _StreamSnapshot(b"", 0, False),
+            _StreamSnapshot(b"Process cancelled.", len(b"Process cancelled."), False),
+            False,
+        )
 
     popen_kwargs: dict[str, object] = {
         "cwd": str(cwd),
@@ -373,45 +1012,143 @@ def _run_subprocess_sync(
         popen_kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(args, **popen_kwargs)  # type: ignore[arg-type,call-overload]
-    if tracker is not None and not tracker.register(proc):
-        try:
-            proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
-        return -1, b"", b"Process cancelled.", False
+    job_handle: _WindowsJobHandle | None = None
+    if os.name == "nt":
+        candidate = _WindowsJobHandle()
+        if candidate.assign(proc.pid):
+            job_handle = candidate
+        else:
+            candidate.close()
 
+    t_out: threading.Thread | None = None
+    t_err: threading.Thread | None = None
     try:
-        stdout, stderr = proc.communicate(timeout=timeout_s)
-        if tracker is not None and tracker.is_cancelled:
-            return -1, stdout or b"", stderr or b"Process cancelled.", False
-        return proc.returncode, stdout or b"", stderr or b"", False
-    except subprocess.TimeoutExpired:
-        _kill_process_tree(proc)
+        if tracker is not None and not tracker.register(proc, job_handle=job_handle):
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            return (
+                -1,
+                _StreamSnapshot(b"", 0, False),
+                _StreamSnapshot(b"Process cancelled.", len(b"Process cancelled."), False),
+                False,
+            )
+
+        out_cap = _StreamCapture(max_capture_bytes, capture_mode)
+        err_cap = _StreamCapture(max_capture_bytes, capture_mode)
+        t_out = threading.Thread(
+            target=_drain_stream_bounded,
+            kwargs={"stream": proc.stdout, "capture": out_cap},
+            daemon=True,
+        )
+        t_err = threading.Thread(
+            target=_drain_stream_bounded,
+            kwargs={"stream": proc.stderr, "capture": err_cap},
+            daemon=True,
+        )
+        t_out_started = False
+        t_err_started = False
         try:
-            stdout, stderr = proc.communicate(timeout=5)
+            t_out.start()
+            t_out_started = True
+            t_err.start()
+            t_err_started = True
+        except RuntimeError:
+            _kill_process_tree(proc, job_handle)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            if t_out_started:
+                t_out.join(timeout=1.0)
+            if t_err_started:
+                t_err.join(timeout=1.0)
+            if not t_out_started or not t_out.is_alive():
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+            if not t_err_started or not t_err.is_alive():
+                if proc.stderr is not None:
+                    try:
+                        proc.stderr.close()
+                    except Exception:
+                        pass
+            raise
+
+        try:
+            rc = proc.wait(timeout=timeout_s)
+            t_out.join(timeout=1.0)
+            t_err.join(timeout=1.0)
+            if t_out.is_alive() or t_err.is_alive():
+                # Never call proc.stdout/stderr.close() from main thread (deadlocks CPython BufferedReader lock).
+                _kill_process_tree(proc, job_handle)
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
+            stdout = out_cap.snapshot()
+            stderr = err_cap.snapshot()
+            if tracker is not None and tracker.is_cancelled:
+                return (
+                    -1,
+                    stdout,
+                    stderr
+                    if stderr.data
+                    else _StreamSnapshot(b"Process cancelled.", len(b"Process cancelled."), False),
+                    False,
+                )
+            return rc, stdout, stderr, False
         except subprocess.TimeoutExpired:
-            stdout, stderr = b"", b""
-        return -1, stdout or b"", stderr or b"", True
+            _kill_process_tree(proc, job_handle)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            t_out.join(timeout=1.0)
+            t_err.join(timeout=1.0)
+            stdout = out_cap.snapshot()
+            stderr = err_cap.snapshot()
+            return -1, stdout, stderr, True
     finally:
         if tracker is not None:
             tracker.unregister(proc)
+        if job_handle is not None:
+            job_handle.close()
 
 
 def _format_process_output(
     returncode: int,
-    stdout: bytes,
-    stderr: bytes,
+    stdout: _StreamSnapshot,
+    stderr: _StreamSnapshot,
     timed_out: bool,
     timeout_s: float,
     max_bytes: int,
 ) -> str:
-    combined = stdout
-    if stderr:
-        if combined:
-            combined = combined + (b"" if combined.endswith(b"\n") else b"\n") + b"[stderr]\n" + stderr
-        else:
-            combined = b"[stderr]\n" + stderr
-    text = _truncate_head_tail_bytes(combined, max_bytes)
+    if stdout.data and stderr.data:
+        sep = (b"" if stdout.data.endswith(b"\n") else b"\n") + b"[stderr]\n"
+        combined = stdout.data + sep + stderr.data
+        total_raw = stdout.raw_total + len(sep) + stderr.raw_total
+    elif stderr.data:
+        prefix_b = b"[stderr]\n"
+        combined = prefix_b + stderr.data
+        total_raw = len(prefix_b) + stderr.raw_total
+    else:
+        combined = stdout.data
+        total_raw = stdout.raw_total
+
+    if not (stdout.truncated or stderr.truncated):
+        text = _truncate_head_tail_bytes(combined, max_bytes)
+    else:
+        head_b = min(max_bytes // 2, len(combined) // 2)
+        tail_b = min(max_bytes - head_b, len(combined) - head_b)
+        head_text = combined[:head_b].decode("utf-8", errors="replace")
+        tail_text = combined[-tail_b:].decode("utf-8", errors="replace") if tail_b > 0 else ""
+        marker = (
+            f"\n... [truncated {total_raw} bytes -> kept head {head_b} + tail {tail_b} bytes] ...\n"
+        )
+        text = head_text + marker + tail_text
+
     if timed_out:
         prefix = f"Command timed out after {timeout_s:.1f}s (process tree terminated)."
         return f"{prefix}\n{text}" if text else prefix
@@ -620,6 +1357,60 @@ def _parse_batch_query(raw_query: str) -> tuple[str, str, str | None, str | None
     return mode, " ".join(body_tokens), in_path, glob_pattern, ignore_case, no_ignore
 
 
+def resolve_search_target(
+    read_jail: PathJail,
+    base_cwd: Path,
+    in_path: str | None,
+) -> tuple[Path, Path, str]:
+    """Resolve a search path (relative ``in_path`` anchored at ``base_cwd``) within ``read_jail``.
+
+    Returns ``(target_abs, root_cwd, rel_target)``.
+    """
+    if in_path is None or in_path == "":
+        target = base_cwd
+    elif in_path.startswith("/") or in_path.startswith("\\") or Path(in_path).is_absolute():
+        target = read_jail.resolve(in_path, prefer_existing=True)
+    else:
+        candidate_real = os.path.realpath(os.path.join(str(base_cwd), in_path))
+        if read_jail._is_allowed(candidate_real) and os.path.exists(candidate_real):
+            target = Path(candidate_real)
+        else:
+            target = read_jail.resolve(in_path, prefer_existing=True)
+    root = read_jail.root_for(target)
+    rel_target = os.path.relpath(str(target), str(root))
+    return target, root, rel_target
+
+
+def _read_line_bounded(handle: Any, max_bytes: int) -> tuple[bytes, bool, bool]:
+    """Read one physical line retaining at most ``max_bytes`` content bytes.
+
+    Drains oversized remainders in 64 KB chunks so peak memory stays bounded
+    while preserving exact physical line numbers. Returns ``(kept, got_any, clipped)``.
+    """
+    kept = bytearray()
+    got_any = False
+    clipped = False
+    while True:
+        chunk = handle.readline(65536)
+        if not chunk:
+            break
+        got_any = True
+        has_nl = chunk.endswith(b"\n")
+        payload = chunk[:-1] if has_nl else chunk
+        if has_nl and payload.endswith(b"\r"):
+            payload = payload[:-1]
+        if len(kept) < max_bytes:
+            need = max_bytes - len(kept)
+            kept.extend(payload[:need])
+            if len(payload) > need:
+                clipped = True
+        elif payload:
+            clipped = True
+        if has_nl:
+            break
+    return bytes(kept), got_any, clipped
+
+
 def register_builtin_tools(
     registry: ToolRegistry,
     allowed_roots: Sequence[str | Path],
@@ -650,51 +1441,142 @@ def register_builtin_tools(
         if target.is_dir():
             raise IsADirectoryError(f"Path is a directory, not a file: '{path}'.")
 
-        raw_bytes = target.read_bytes()
-        text = raw_bytes.decode("utf-8", errors="replace")
-        lines = text.splitlines()
-        total = len(lines)
-        if total == 0:
-            return "(empty file)"
-
         start = 1 if start_line is None else max(1, start_line)
-        end = total if end_line is None else min(total, end_line)
-        if start > total:
-            return f"(start_line {start} exceeds file length of {total} lines)"
-        if end < start:
-            return f"(invalid line range: start_line={start} > end_line={end})"
+        if end_line is not None and end_line < start:
+            return f"(invalid line range: start_line={start} > end_line={end_line})"
 
         out_lines: list[str] = []
         used_bytes = 0
         truncated = False
+        has_more = False
         shown_end = start - 1
-        for lineno in range(start, end + 1):
-            formatted = f"{lineno}: {lines[lineno - 1]}"
-            line_bytes = len((formatted + "\n").encode("utf-8", errors="replace"))
-            if len(out_lines) >= MAX_READ_LINES or (out_lines and used_bytes + line_bytes > MAX_READ_BYTES):
-                truncated = True
-                break
-            if not out_lines and line_bytes > MAX_READ_BYTES:
-                formatted = formatted.encode("utf-8", errors="replace")[:MAX_READ_BYTES].decode(
-                    "utf-8", errors="replace"
-                )
+        lineno = 0
+
+        with target.open("rb") as handle:
+            while True:
+                if lineno + 1 < start:
+                    _, got_any, _ = _read_line_bounded(handle, 0)
+                    if not got_any:
+                        break
+                    lineno += 1
+                    continue
+                if end_line is not None and lineno + 1 > end_line:
+                    if handle.peek(1):
+                        has_more = True
+                    break
+                raw_line, got_any, line_clipped = _read_line_bounded(handle, MAX_READ_BYTES)
+                if not got_any:
+                    break
+                lineno += 1
+                line_text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                formatted = f"{lineno}: {line_text}"
+                line_bytes = len((formatted + "\n").encode("utf-8", errors="replace"))
+                if len(out_lines) >= MAX_READ_LINES or (out_lines and used_bytes + line_bytes > MAX_READ_BYTES):
+                    truncated = True
+                    has_more = True
+                    break
+                if not out_lines and (line_clipped or line_bytes > MAX_READ_BYTES):
+                    formatted = formatted.encode("utf-8", errors="replace")[:MAX_READ_BYTES].decode(
+                        "utf-8", errors="replace"
+                    )
+                    out_lines.append(formatted)
+                    shown_end = lineno
+                    truncated = True
+                    if handle.peek(1):
+                        has_more = True
+                    break
                 out_lines.append(formatted)
+                used_bytes += line_bytes
                 shown_end = lineno
-                truncated = True
-                break
-            out_lines.append(formatted)
-            used_bytes += line_bytes
-            shown_end = lineno
+
+        if lineno == 0:
+            return "(empty file)"
+        if start > lineno:
+            return f"(start_line {start} exceeds file length of {lineno} lines)"
 
         body = "\n".join(out_lines)
-        if truncated or shown_end < total:
+        if truncated or has_more:
             reason = (
                 f" (truncated at limit {MAX_READ_LINES} lines / {MAX_READ_BYTES} bytes)"
                 if truncated
                 else ""
             )
-            body += f"\n[Showing lines {start}-{shown_end} of {total}{reason}]"
+            suffix = "+" if has_more else ""
+            body += f"\n[Showing lines {start}-{shown_end}{suffix}{reason}]"
         return body
+
+    def _reject_readonly_metachars(text: str, message_fmt: str) -> None:
+        for meta in _SHELL_METACHAR_TOKENS:
+            if meta in text:
+                raise PermissionError(message_fmt.format(meta=repr(meta)))
+
+    def _build_rg_argv(
+        rg_bin: str,
+        *,
+        files_only: bool,
+        rel_target: str,
+        pattern: str | None = None,
+        glob_pat: str | None = None,
+        fixed_strings: bool = False,
+        ignore_case: bool = False,
+        no_ignore: bool = False,
+    ) -> list[str]:
+        if files_only:
+            argv = [rg_bin, "--files", "--color", "never"]
+        else:
+            argv = [rg_bin, "--line-number", "--no-heading", "--color", "never"]
+            if fixed_strings:
+                argv.append("--fixed-strings")
+            if ignore_case:
+                argv.append("--ignore-case")
+        if no_ignore:
+            argv.append("--no-ignore")
+        if glob_pat:
+            argv.extend(["--glob", glob_pat])
+        if files_only:
+            argv.extend(["--", rel_target])
+        else:
+            argv.extend(["--", pattern or "", rel_target])
+        return argv
+
+    async def _run_rg(
+        argv: list[str],
+        *,
+        cwd: Path,
+        capture_cap: int,
+        empty_label: str,
+        timeout_label: str,
+        error_label: str,
+        timeout_s: float = DEFAULT_BASH_TIMEOUT_S,
+    ) -> str:
+        cap = min(max(1, capture_cap), MAX_SEARCH_BYTES)
+        eff_timeout = max(0.05, float(timeout_s))
+        rc, stdout, stderr, timed_out = await _run_subprocess_async(
+            argv,
+            cwd=cwd,
+            timeout_s=eff_timeout,
+            shell=False,
+            tracker=process_tracker,
+            max_capture_bytes=cap,
+            capture_mode="head",
+        )
+        if timed_out:
+            return f"{timeout_label} timed out after {eff_timeout:.1f}s."
+        if rc == 1:
+            return empty_label
+        if rc < 0:
+            err = stderr.data.decode("utf-8", errors="replace").strip()
+            detail = f": {err}" if err else ""
+            raise RuntimeError(f"{error_label} terminated/cancelled (exit {rc}){detail}")
+        if rc >= 2:
+            err = stderr.data.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"{error_label} failed (exit {rc}): {err}")
+        text = stdout.data.decode("utf-8", errors="replace").strip()
+        return (
+            _truncate_search_text(text, cap, truncated=stdout.truncated, raw_bytes=stdout.raw_total)
+            if (text or stdout.truncated)
+            else empty_label
+        )
 
     async def grep(
         pattern: str,
@@ -705,39 +1587,28 @@ def register_builtin_tools(
         max_bytes: int = MAX_SEARCH_BYTES,
     ) -> str:
         rg_bin = _require_rg(rg_binary)
-        target = read_jail.resolve(path, prefer_existing=True)
+        base_cwd = Path(read_jail.allowed_roots[0])
+        target, root, rel_target = resolve_search_target(read_jail, base_cwd, path)
         if not target.exists():
             raise FileNotFoundError(f"Search path not found: '{path}'.")
-        root = read_jail.root_for(target)
-        rel_target = os.path.relpath(str(target), str(root))
 
-        argv = [rg_bin, "--line-number", "--no-heading", "--color", "never"]
-        if fixed_strings:
-            argv.append("--fixed-strings")
-        if ignore_case:
-            argv.append("--ignore-case")
-        if glob:
-            argv.extend(["--glob", glob])
-        argv.extend(["--", pattern, rel_target])
-
-        rc, stdout, stderr, timed_out = await asyncio.to_thread(
-            _run_subprocess_sync,
+        argv = _build_rg_argv(
+            rg_bin,
+            files_only=False,
+            rel_target=rel_target,
+            pattern=pattern,
+            glob_pat=glob,
+            fixed_strings=fixed_strings,
+            ignore_case=ignore_case,
+        )
+        return await _run_rg(
             argv,
             cwd=root,
-            timeout_s=DEFAULT_BASH_TIMEOUT_S,
-            shell=False,
-            tracker=process_tracker,
+            capture_cap=max_bytes,
+            empty_label="(no matches)",
+            timeout_label="grep",
+            error_label="rg",
         )
-        if timed_out:
-            return f"grep timed out after {DEFAULT_BASH_TIMEOUT_S:.1f}s."
-        if rc == 1:
-            return "(no matches)"
-        if rc >= 2:
-            err = stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"rg failed (exit {rc}): {err}")
-        text = stdout.decode("utf-8", errors="replace").strip()
-        cap = max(1, max_bytes)
-        return _truncate_search_text(text, cap) if text else "(no matches)"
 
     async def glob_files(
         pattern: str | None = None,
@@ -745,48 +1616,65 @@ def register_builtin_tools(
         max_bytes: int = MAX_SEARCH_BYTES,
     ) -> str:
         rg_bin = _require_rg(rg_binary)
-        target = read_jail.resolve(path, prefer_existing=True)
+        base_cwd = Path(read_jail.allowed_roots[0])
+        target, root, rel_target = resolve_search_target(read_jail, base_cwd, path)
         if not target.exists():
             raise FileNotFoundError(f"Glob path not found: '{path}'.")
-        root = read_jail.root_for(target)
-        rel_target = os.path.relpath(str(target), str(root))
 
-        argv = [rg_bin, "--files", "--color", "never"]
-        if pattern:
-            argv.extend(["--glob", pattern])
-        argv.append(rel_target)
-
-        rc, stdout, stderr, timed_out = await asyncio.to_thread(
-            _run_subprocess_sync,
+        argv = _build_rg_argv(
+            rg_bin,
+            files_only=True,
+            rel_target=rel_target,
+            glob_pat=pattern,
+        )
+        return await _run_rg(
             argv,
             cwd=root,
-            timeout_s=DEFAULT_BASH_TIMEOUT_S,
-            shell=False,
-            tracker=process_tracker,
+            capture_cap=max_bytes,
+            empty_label="(no matching files)",
+            timeout_label="glob",
+            error_label="rg --files",
         )
-        if timed_out:
-            return f"glob timed out after {DEFAULT_BASH_TIMEOUT_S:.1f}s."
-        if rc == 1:
-            return "(no matching files)"
-        if rc >= 2:
-            err = stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"rg --files failed (exit {rc}): {err}")
-        text = stdout.decode("utf-8", errors="replace").strip()
-        cap = max(1, max_bytes)
-        return _truncate_search_text(text, cap) if text else "(no matching files)"
 
     async def run_readonly_git(argv: list[str], cwd: Path, timeout_s: float) -> str:
-        validated = validate_readonly_git_argv(argv)
+        validated = validate_readonly_git_argv(argv, cwd=cwd, read_jail=read_jail)
         git_bin = _require_git()
-        exec_argv = [git_bin, *validated[1:]]
-        rc, stdout, stderr, timed_out = await asyncio.to_thread(
-            _run_subprocess_sync,
+        ceiling_dir = read_jail.root_for(cwd).parent
+        git_env = build_sanitized_git_env(ceiling_dir=ceiling_dir)
+
+        sub_args = validated[1:]
+        subcmd_idx = 0
+        while subcmd_idx < len(sub_args) and sub_args[subcmd_idx] == "--no-pager":
+            subcmd_idx += 1
+        subcmd = sub_args[subcmd_idx]
+
+        if subcmd == "diff":
+            wt_rc, wt_out, _, wt_to = await _run_subprocess_async(
+                [git_bin, "--no-pager", "rev-parse", "--is-inside-work-tree"],
+                cwd=cwd,
+                timeout_s=min(timeout_s, 10.0),
+                env=git_env,
+                shell=False,
+                tracker=process_tracker,
+                max_capture_bytes=256,
+            )
+            if wt_to or wt_rc != 0 or wt_out.data.strip() != b"true":
+                raise PermissionError(
+                    "'git diff' is only permitted inside a git work tree in read_only mode."
+                )
+
+        if sub_args and sub_args[0] == "--no-pager":
+            exec_argv = [git_bin, *sub_args]
+        else:
+            exec_argv = [git_bin, "--no-pager", *sub_args]
+        rc, stdout, stderr, timed_out = await _run_subprocess_async(
             exec_argv,
             cwd=cwd,
             timeout_s=timeout_s,
-            env=build_sanitized_git_env(),
+            env=git_env,
             shell=False,
             tracker=process_tracker,
+            max_capture_bytes=MAX_BASH_OUTPUT_BYTES,
         )
         return _format_process_output(rc, stdout, stderr, timed_out, timeout_s, MAX_BASH_OUTPUT_BYTES)
 
@@ -801,72 +1689,42 @@ def register_builtin_tools(
             raise NotADirectoryError(f"Working directory does not exist or is not a directory: '{cwd}'.")
 
         if registry.permission_mode == "read_only":
-            for meta in _SHELL_METACHAR_TOKENS:
-                if meta in command:
-                    raise PermissionError(
-                        f"Shell metacharacter {meta!r} is not permitted in read_only mode. "
-                        "Use grep, glob, or read_file for file inspection and searching; "
-                        "read_only bash allows ONLY bare read-only git subcommands "
-                        f"({', '.join(sorted(ALLOWED_GIT_SUBCOMMANDS))}) with NO pipes (|), "
-                        "chaining (;, &&), redirection (>), or 'git -C'."
-                    )
+            _reject_readonly_metachars(
+                command,
+                "Shell metacharacter {meta} is not permitted in read_only mode. "
+                "Use grep, glob, or read_file for file inspection and searching; "
+                "read_only bash allows ONLY bare read-only git subcommands "
+                f"({', '.join(sorted(ALLOWED_GIT_SUBCOMMANDS))}) with NO pipes (|), "
+                "chaining (;, &&), redirection (>), or 'git -C'.",
+            )
             argv = _split_raw_tokens(command)
             return await run_readonly_git(argv, target_cwd, clamped_timeout)
 
         if os.name == "nt":
-            if effective_shell_mode == "bash":
-                win_bash = _resolve_windows_bash()
-                if not win_bash:
+            win_bash = _resolve_windows_bash() if effective_shell_mode in ("bash", "auto") else None
+            if win_bash:
+                shell_argv = [win_bash, "-c", command]
+                shell_env = _build_bash_env(using_git_bash=True)
+            else:
+                if effective_shell_mode == "bash":
                     raise FileNotFoundError("Git Bash not found on host (shell_mode='bash').")
-                rc, stdout, stderr, timed_out = await asyncio.to_thread(
-                    _run_subprocess_sync,
-                    [win_bash, "-c", command],
-                    cwd=target_cwd,
-                    timeout_s=clamped_timeout,
-                    env=_build_bash_env(using_git_bash=True),
-                    shell=False,
-                    tracker=process_tracker,
-                )
-            elif effective_shell_mode == "powershell":
                 ps_bin = _resolve_windows_powershell()
                 if not ps_bin:
-                    raise FileNotFoundError("Windows PowerShell not found on host (shell_mode='powershell').")
-                rc, stdout, stderr, timed_out = await asyncio.to_thread(
-                    _run_subprocess_sync,
-                    [ps_bin, "-NoProfile", "-NonInteractive", "-Command", _PS_UTF8_PREFIX + command],
-                    cwd=target_cwd,
-                    timeout_s=clamped_timeout,
-                    env=_build_bash_env(using_git_bash=False),
-                    shell=False,
-                    tracker=process_tracker,
-                )
-            else:
-                win_bash = _resolve_windows_bash()
-                if win_bash:
-                    rc, stdout, stderr, timed_out = await asyncio.to_thread(
-                        _run_subprocess_sync,
-                        [win_bash, "-c", command],
-                        cwd=target_cwd,
-                        timeout_s=clamped_timeout,
-                        env=_build_bash_env(using_git_bash=True),
-                        shell=False,
-                        tracker=process_tracker,
+                    raise FileNotFoundError(
+                        "Windows PowerShell not found on host (shell_mode='powershell')."
+                        if effective_shell_mode == "powershell"
+                        else "Neither Git Bash nor Windows PowerShell was found on host."
                     )
-                else:
-                    ps_bin = _resolve_windows_powershell()
-                    if not ps_bin:
-                        raise FileNotFoundError(
-                            "Neither Git Bash nor Windows PowerShell was found on host."
-                        )
-                    rc, stdout, stderr, timed_out = await asyncio.to_thread(
-                        _run_subprocess_sync,
-                        [ps_bin, "-NoProfile", "-NonInteractive", "-Command", _PS_UTF8_PREFIX + command],
-                        cwd=target_cwd,
-                        timeout_s=clamped_timeout,
-                        env=_build_bash_env(using_git_bash=False),
-                        shell=False,
-                        tracker=process_tracker,
-                    )
+                shell_argv = [ps_bin, "-NoProfile", "-NonInteractive", "-Command", _PS_UTF8_PREFIX + command]
+                shell_env = _build_bash_env(using_git_bash=False)
+            rc, stdout, stderr, timed_out = await _run_subprocess_async(
+                shell_argv,
+                cwd=target_cwd,
+                timeout_s=clamped_timeout,
+                env=shell_env,
+                shell=False,
+                tracker=process_tracker,
+            )
             return _format_process_output(
                 rc, stdout, stderr, timed_out, clamped_timeout, MAX_BASH_OUTPUT_BYTES
             )
@@ -875,8 +1733,7 @@ def register_builtin_tools(
             pwsh_bin = shutil.which("pwsh") or shutil.which("powershell")
             if not pwsh_bin:
                 raise FileNotFoundError("PowerShell ('pwsh') not found on host (shell_mode='powershell').")
-            rc, stdout, stderr, timed_out = await asyncio.to_thread(
-                _run_subprocess_sync,
+            rc, stdout, stderr, timed_out = await _run_subprocess_async(
                 [pwsh_bin, "-NoProfile", "-NonInteractive", "-Command", command],
                 cwd=target_cwd,
                 timeout_s=clamped_timeout,
@@ -886,8 +1743,7 @@ def register_builtin_tools(
         else:
             bash_bin = shutil.which("bash")
             if bash_bin:
-                rc, stdout, stderr, timed_out = await asyncio.to_thread(
-                    _run_subprocess_sync,
+                rc, stdout, stderr, timed_out = await _run_subprocess_async(
                     [bash_bin, "-c", command],
                     cwd=target_cwd,
                     timeout_s=clamped_timeout,
@@ -895,8 +1751,7 @@ def register_builtin_tools(
                     tracker=process_tracker,
                 )
             else:
-                rc, stdout, stderr, timed_out = await asyncio.to_thread(
-                    _run_subprocess_sync,
+                rc, stdout, stderr, timed_out = await _run_subprocess_async(
                     command,
                     cwd=target_cwd,
                     timeout_s=clamped_timeout,
@@ -954,76 +1809,106 @@ def register_builtin_tools(
         cwd: str | None = None,
         maxBytes: int = MAX_SEARCH_BYTES,
     ) -> str:
+        if len(queries) > _MAX_BATCH_SEARCH_QUERIES:
+            raise ValueError(
+                f"batch_search supports at most {_MAX_BATCH_SEARCH_QUERIES} queries (got {len(queries)})."
+            )
         base_cwd = read_jail.resolve(cwd if cwd is not None else ".", prefer_existing=True)
         if not base_cwd.exists() or not base_cwd.is_dir():
             raise NotADirectoryError(f"Search cwd not found or not a directory: '{cwd}'.")
-        base_root = read_jail.root_for(base_cwd)
-        base_rel = os.path.relpath(str(base_cwd), str(base_root))
-        cap = max(1, maxBytes)
+        cap = min(max(1, maxBytes), MAX_SEARCH_BYTES)
+        active_tracker = _ACTIVE_PROCESS_TRACKER.get() or process_tracker
+        deadline = time.monotonic() + DEFAULT_BASH_TIMEOUT_S
+
+        async def _run_batch_rg(
+            argv: list[str],
+            *,
+            cwd: Path,
+            empty_label: str,
+            timeout_label: str,
+            error_label: str,
+            timeout_s: float,
+        ) -> str:
+            try:
+                return await _run_rg(
+                    argv,
+                    cwd=cwd,
+                    capture_cap=cap,
+                    empty_label=empty_label,
+                    timeout_label=timeout_label,
+                    error_label=error_label,
+                    timeout_s=timeout_s,
+                )
+            except RuntimeError as exc:
+                if active_tracker is not None and active_tracker.is_cancelled:
+                    raise
+                return f"({exc})"
 
         sections: list[str] = []
         for raw_q in queries:
-            mode, body, in_path, glob_pat, ignore_case, no_ignore = _parse_batch_query(raw_q)
+            if active_tracker is not None and active_tracker.is_cancelled:
+                raise RuntimeError("batch_search cancelled.")
+            remaining = deadline - time.monotonic()
             header = f"=== Query: {raw_q} ==="
+            if remaining <= 0:
+                sections.append(
+                    f"{header}\n(batch_search aggregate timeout of {DEFAULT_BASH_TIMEOUT_S:.1f}s exhausted; remaining queries skipped)"
+                )
+                break
+            mode, body, in_path, glob_pat, ignore_case, no_ignore = _parse_batch_query(raw_q)
             if mode == "git":
-                for meta in _SHELL_METACHAR_TOKENS:
-                    if meta in body:
-                        raise PermissionError(
-                            f"Shell metacharacter {meta!r} is not permitted in batch_search git query."
-                        )
+                _reject_readonly_metachars(
+                    body,
+                    "Shell metacharacter {meta} is not permitted in batch_search git query.",
+                )
                 git_tokens = _split_raw_tokens(body)
                 if not git_tokens or git_tokens[0] != "git":
                     git_tokens = ["git", *git_tokens]
-                result = await run_readonly_git(git_tokens, base_cwd, DEFAULT_BASH_TIMEOUT_S)
-                sections.append(f"{header}\n{result}")
-                continue
-
-            if in_path is not None:
-                target_path = in_path
-            else:
-                target_path = base_rel
-
-            if mode == "glob":
-                result = await glob_files(pattern=body or glob_pat, path=target_path, max_bytes=cap)
+                result = await run_readonly_git(git_tokens, base_cwd, remaining)
                 sections.append(f"{header}\n{result}")
                 continue
 
             rg_bin = _require_rg(rg_binary)
-            target = read_jail.resolve(target_path, prefer_existing=True)
+            target, root, rel_target = resolve_search_target(read_jail, base_cwd, in_path)
             if not target.exists():
-                sections.append(f"{header}\n(path not found: {target_path})")
+                sections.append(f"{header}\n(path not found: {in_path or '.'})")
                 continue
-            root = read_jail.root_for(target)
-            rel_target = os.path.relpath(str(target), str(root))
-            argv = [rg_bin, "--line-number", "--no-heading", "--color", "never"]
-            if mode == "text":
-                argv.append("--fixed-strings")
-            if ignore_case:
-                argv.append("--ignore-case")
-            if no_ignore:
-                argv.append("--no-ignore")
-            if glob_pat:
-                argv.extend(["--glob", glob_pat])
-            argv.extend(["--", body, rel_target])
 
-            rc, stdout, stderr, timed_out = await asyncio.to_thread(
-                _run_subprocess_sync,
-                argv,
-                cwd=root,
-                timeout_s=DEFAULT_BASH_TIMEOUT_S,
-                shell=False,
-                tracker=process_tracker,
-            )
-            if timed_out:
-                result = f"(timed out after {DEFAULT_BASH_TIMEOUT_S:.1f}s)"
-            elif rc == 1:
-                result = "(no matches)"
-            elif rc >= 2:
-                err = stderr.decode("utf-8", errors="replace").strip()
-                result = f"(rg error exit {rc}: {err})"
+            if mode == "glob":
+                argv = _build_rg_argv(
+                    rg_bin,
+                    files_only=True,
+                    rel_target=rel_target,
+                    glob_pat=body or glob_pat,
+                    no_ignore=no_ignore,
+                )
+                result = await _run_batch_rg(
+                    argv,
+                    cwd=root,
+                    empty_label="(no matching files)",
+                    timeout_label="glob",
+                    error_label="rg --files",
+                    timeout_s=remaining,
+                )
             else:
-                out_text = stdout.decode("utf-8", errors="replace").strip()
-                result = out_text if out_text else "(no matches)"
+                argv = _build_rg_argv(
+                    rg_bin,
+                    files_only=False,
+                    rel_target=rel_target,
+                    pattern=body,
+                    glob_pat=glob_pat,
+                    fixed_strings=mode == "text",
+                    ignore_case=ignore_case,
+                    no_ignore=no_ignore,
+                )
+                result = await _run_batch_rg(
+                    argv,
+                    cwd=root,
+                    empty_label="(no matches)",
+                    timeout_label="rg",
+                    error_label="rg",
+                    timeout_s=remaining,
+                )
             sections.append(f"{header}\n{result}")
 
         combined = "\n\n".join(sections)
@@ -1069,7 +1954,12 @@ def register_builtin_tools(
                     "glob": {"type": "string"},
                     "fixed_strings": {"type": "boolean", "default": False},
                     "ignore_case": {"type": "boolean", "default": False},
-                    "max_bytes": {"type": "integer", "minimum": 1, "default": MAX_SEARCH_BYTES},
+                    "max_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_SEARCH_BYTES,
+                        "default": MAX_SEARCH_BYTES,
+                    },
                 },
                 "required": ["pattern"],
                 "additionalProperties": False,
@@ -1089,7 +1979,12 @@ def register_builtin_tools(
                 "properties": {
                     "pattern": {"type": "string", "description": "Optional glob pattern filter."},
                     "path": {"type": "string", "default": "."},
-                    "max_bytes": {"type": "integer", "minimum": 1, "default": MAX_SEARCH_BYTES},
+                    "max_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_SEARCH_BYTES,
+                        "default": MAX_SEARCH_BYTES,
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -1214,9 +2109,15 @@ def register_builtin_tools(
                             "type": "array",
                             "items": {"type": "string"},
                             "minItems": 1,
+                            "maxItems": _MAX_BATCH_SEARCH_QUERIES,
                         },
                         "cwd": {"type": "string"},
-                        "maxBytes": {"type": "integer", "minimum": 1, "default": MAX_SEARCH_BYTES},
+                        "maxBytes": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": MAX_SEARCH_BYTES,
+                            "default": MAX_SEARCH_BYTES,
+                        },
                     },
                     "required": ["queries"],
                     "additionalProperties": False,
