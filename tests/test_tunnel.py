@@ -55,10 +55,13 @@ def _inflate_all(
     *,
     max_members: int = tunnel_mod.DEFAULT_MAX_GZIP_MEMBERS,
 ) -> bytes:
-    inf = tunnel_mod._GzipStreamInflater(max_bytes, max_gzip_members=max_members)
-    inf.feed(raw)
-    inf.finish()
-    return b"".join(inf.chunks)
+    async def _run() -> bytes:
+        inf = tunnel_mod._GzipStreamInflater(max_bytes, max_gzip_members=max_members)
+        await inf.afeed(raw)
+        inf.finish()
+        return b"".join(inf.chunks)
+
+    return run_async(_run())
 
 
 def _auth(token: str = "secret") -> list[tuple[bytes, bytes]]:
@@ -596,37 +599,41 @@ def test_gzip_stream_inflater_sync_feed_coalescing_and_limits() -> None:
         _inflate_all(b"", 64)
 
     # 1-byte-at-a-time multi-member + trailer split.
-    multi_parts = [b"alpha-" * 20, b"", b"beta-" * 30, b"gamma"]
-    multi_gz = b"".join(gzip.compress(p) for p in multi_parts)
-    inf = tunnel_mod._GzipStreamInflater(max_decompressed_bytes=4096, max_gzip_members=8)
-    for i in range(len(multi_gz)):
-        inf.feed(multi_gz[i : i + 1])
-    inf.finish()
-    assert b"".join(inf.chunks) == b"".join(multi_parts)
+    async def _run_incremental() -> None:
+        multi_parts = [b"alpha-" * 20, b"", b"beta-" * 30, b"gamma"]
+        multi_gz = b"".join(gzip.compress(p) for p in multi_parts)
+        inf = tunnel_mod._GzipStreamInflater(max_decompressed_bytes=4096, max_gzip_members=8)
+        for i in range(len(multi_gz)):
+            await inf.afeed(multi_gz[i : i + 1])
+        inf.finish()
+        assert b"".join(inf.chunks) == b"".join(multi_parts)
 
-    empty_inf = tunnel_mod._GzipStreamInflater(max_decompressed_bytes=64)
-    with pytest.raises(tunnel_mod._BadGzip):
-        empty_inf.finish()
+        empty_inf = tunnel_mod._GzipStreamInflater(max_decompressed_bytes=64)
+        with pytest.raises(tunnel_mod._BadGzip):
+            empty_inf.finish()
 
-    trunc_inf = tunnel_mod._GzipStreamInflater(max_decompressed_bytes=64)
-    trunc_inf.feed(gzip.compress(b"hello world")[:-3])
-    with pytest.raises(tunnel_mod._BadGzip):
-        trunc_inf.finish()
+        trunc_inf = tunnel_mod._GzipStreamInflater(max_decompressed_bytes=64)
+        await trunc_inf.afeed(gzip.compress(b"hello world")[:-3])
+        with pytest.raises(tunnel_mod._BadGzip):
+            trunc_inf.finish()
 
-    over_inf = tunnel_mod._GzipStreamInflater(max_decompressed_bytes=64, max_gzip_members=2)
-    with pytest.raises(tunnel_mod._BadGzip):
-        over_inf.feed(b"".join(gzip.compress(b"x") for _ in range(3)))
+        over_inf = tunnel_mod._GzipStreamInflater(max_decompressed_bytes=64, max_gzip_members=2)
+        with pytest.raises(tunnel_mod._BadGzip):
+            await over_inf.afeed(b"".join(gzip.compress(b"x") for _ in range(3)))
 
-    # 64 KiB bytearray coalescing on 1-byte stored-deflate chunks.
-    payload = b"0123456789abcdef" * 6400  # 102,400 bytes
-    co = zlib.compressobj(level=0, wbits=16 + zlib.MAX_WBITS)
-    gz_raw = co.compress(payload) + co.flush()
-    inf_coal = tunnel_mod._GzipStreamInflater(max_decompressed_bytes=200_000)
-    for i in range(len(gz_raw)):
-        inf_coal.feed(gz_raw[i : i + 1])
-    inf_coal.finish()
-    assert b"".join(inf_coal.chunks) == payload
-    assert len(inf_coal.chunks) == 2
+        # 64 KiB bytearray coalescing on 1-byte stored-deflate chunks.
+        payload = b"0123456789abcdef" * 6400  # 102,400 bytes
+        co = zlib.compressobj(level=0, wbits=16 + zlib.MAX_WBITS)
+        gz_raw = co.compress(payload) + co.flush()
+        inf_coal = tunnel_mod._GzipStreamInflater(max_decompressed_bytes=200_000)
+        for i in range(len(gz_raw)):
+            await inf_coal.afeed(gz_raw[i : i + 1])
+        inf_coal.finish()
+        assert b"".join(inf_coal.chunks) == payload
+        assert len(inf_coal.chunks) == 2
+
+    assert not hasattr(tunnel_mod._GzipStreamInflater, "feed")
+    run_async(_run_incremental())
 
 
 # ---------------------------------------------------------------------------
@@ -1106,13 +1113,24 @@ def test_proxy_single_active_loop_owner_and_cross_thread_close(
         assert st_l1 == 200
         assert created_clients == [(1, loop1)]
 
+        assert not hasattr(cross_proxy, "_cw_pending_closes")
+
+        # Unauthenticated 401 on a second running loop does not bind or trip owner loop check.
+        st_unauth, _, _ = run_async(call_asgi(cross_proxy, method="GET", path="/v1/models", headers=[]))
+        assert st_unauth == 401
+
         with pytest.raises(RuntimeError, match="already bound to another running event loop"):
             run_async(call_asgi(cross_proxy, method="GET", path="/v1/models", headers=_auth("tok")))
 
-        run_async(cross_proxy._cw_close())  # type: ignore[attr-defined]
-        assert first_closed.wait(timeout=5.0), "Client 1 aclose() was not scheduled on running Loop 1"
+        with pytest.raises(RuntimeError, match="already bound to another running event loop"):
+            run_async(cross_proxy._cw_close())  # type: ignore[attr-defined]
+
+        asyncio.run_coroutine_threadsafe(
+            cross_proxy._cw_close(),  # type: ignore[attr-defined]
+            loop1,
+        ).result(timeout=5.0)
+        assert first_closed.wait(timeout=5.0), "Client 1 aclose() was not closed on owner Loop 1"
         assert closed_clients == [(1, loop1)]
-        assert len(cross_proxy._cw_pending_closes) == 0  # type: ignore[attr-defined]
     finally:
         loop1.call_soon_threadsafe(loop1.stop)
         t1.join(timeout=5.0)
@@ -1121,6 +1139,60 @@ def test_proxy_single_active_loop_owner_and_cross_thread_close(
     st3, _, _ = run_async(call_asgi(cross_proxy, method="GET", path="/v1/models", headers=_auth("tok")))
     assert st3 == 200
     assert len(created_clients) == 2
+
+    # Per-generation gate isolation: shutdown while waiter is queued never drives waiters negative.
+    async def _run_gate_interleave() -> None:
+        gate_app = build_remote_auth_proxy_app(
+            "http://upstream.local",
+            "tok",
+            upstream_transport=httpx.MockTransport(_ok_json),
+        )
+        release_holders = asyncio.Event()
+        holder_started = 0
+        holders_ready = asyncio.Event()
+
+        def _make_holder_recv() -> Any:
+            sent_first = False
+
+            async def _recv() -> dict[str, Any]:
+                nonlocal sent_first, holder_started
+                if not sent_first:
+                    sent_first = True
+                    holder_started += 1
+                    if holder_started == tunnel_mod.DEFAULT_MAX_CONCURRENT_DECOMPRESS:
+                        holders_ready.set()
+                    return {"type": "http.request", "body": gzip.compress(b"{}"), "more_body": True}
+                await release_holders.wait()
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            return _recv
+
+        gz_headers = [(b"authorization", b"Bearer tok"), (b"content-encoding", b"gzip")]
+        holders = [
+            asyncio.create_task(
+                call_asgi(gate_app, path="/v1/chat", headers=gz_headers, receive=_make_holder_recv())
+            )
+            for _ in range(tunnel_mod.DEFAULT_MAX_CONCURRENT_DECOMPRESS)
+        ]
+        await holders_ready.wait()
+        await asyncio.sleep(0.02)
+
+        waiter = asyncio.create_task(
+            call_asgi(gate_app, path="/v1/chat", headers=gz_headers, body=gzip.compress(b"{}"))
+        )
+        await asyncio.sleep(0.02)
+        await gate_app._cw_close()  # type: ignore[attr-defined]
+        # New generation request runs immediately on fresh gate while old waiter is still queued.
+        st_new, _, _ = await call_asgi(
+            gate_app, path="/v1/chat", headers=gz_headers, body=gzip.compress(b"{}")
+        )
+        assert st_new == 200
+        release_holders.set()
+        results = await asyncio.gather(*holders, waiter)
+        assert all(st == 200 for st, _, _ in results)
+        await gate_app._cw_close()  # type: ignore[attr-defined]
+
+    run_async(_run_gate_interleave())
 
 
 def test_sse_oversized_line_r2_f01_and_ipv6_host_strip() -> None:
@@ -1195,3 +1267,105 @@ def test_remote_auth_proxy_deleted_attrs_and_concurrent_start_waiters(
 
     start_res = run_async(_run_concurrent_start())
     assert all(isinstance(r, RuntimeError) for r in start_res)
+
+
+def test_proxy_non_sse_chunked_streaming() -> None:
+    class _MultiChunkStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b""
+            yield b"alpha-"
+            yield b""
+            yield b"beta"
+
+    class _EmptyStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b""
+
+    class _PreHeaderErrorStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            raise httpx.ReadError("boom before headers")
+            yield b""  # pragma: no cover
+
+    class _MidStreamErrorStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"partial"
+            raise httpx.ReadError("boom mid-stream")
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/multi":
+            return httpx.Response(200, stream=_MultiChunkStream(), headers={"content-type": "text/plain", "content-length": "999"})
+        if req.url.path == "/v1/empty":
+            return httpx.Response(200, stream=_EmptyStream(), headers={"content-type": "text/plain"})
+        if req.url.path == "/v1/pre-err":
+            return httpx.Response(200, stream=_PreHeaderErrorStream(), headers={"content-type": "text/plain"})
+        if req.url.path == "/v1/mid-err":
+            return httpx.Response(200, stream=_MidStreamErrorStream(), headers={"content-type": "text/plain"})
+        return httpx.Response(404)
+
+    async def _run() -> None:
+        app = build_remote_auth_proxy_app(
+            "http://upstream.local",
+            "tok",
+            upstream_transport=httpx.MockTransport(_handler),
+        )
+        # (a) Multi-chunk streams verbatim, skips empty chunks, omits content-length.
+        events: list[dict[str, Any]] = []
+        sent_req = False
+
+        async def _recv() -> dict[str, Any]:
+            nonlocal sent_req
+            if not sent_req:
+                sent_req = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            return {"type": "http.disconnect"}
+
+        async def _send(msg: dict[str, Any]) -> None:
+            events.append(msg)
+
+        await call_asgi(app, method="GET", path="/v1/multi", headers=_auth("tok"), receive=_recv, send=_send)
+        start = events[0]
+        assert start["status"] == 200
+        assert b"content-length" not in {k for k, _ in start["headers"]}
+        body_events = [e for e in events if e["type"] == "http.response.body"]
+        assert [(e["body"], e["more_body"]) for e in body_events] == [
+            (b"alpha-", True),
+            (b"beta", True),
+            (b"", False),
+        ]
+
+        # (b) 0-byte body emits single more_body=False without content-length.
+        empty_events: list[dict[str, Any]] = []
+        sent_req = False
+        await call_asgi(
+            app,
+            method="GET",
+            path="/v1/empty",
+            headers=_auth("tok"),
+            receive=_recv,
+            send=lambda m: asyncio.sleep(0, result=empty_events.append(m)),
+        )
+        assert empty_events[0]["status"] == 200
+        assert b"content-length" not in {k for k, _ in empty_events[0]["headers"]}
+        assert [(e["body"], e["more_body"]) for e in empty_events[1:]] == [(b"", False)]
+
+        # (c) Pre-header httpx.HTTPError returns 502 JSON.
+        st_err, _, body_err = await call_asgi(app, method="GET", path="/v1/pre-err", headers=_auth("tok"))
+        assert st_err == 502 and b"upstream error" in body_err
+
+        # (d) Mid-stream httpx.HTTPError after headers aborts without emitting more_body=False.
+        mid_events: list[dict[str, Any]] = []
+        sent_req = False
+        with pytest.raises(httpx.ReadError, match="boom mid-stream"):
+            await call_asgi(
+                app,
+                method="GET",
+                path="/v1/mid-err",
+                headers=_auth("tok"),
+                receive=_recv,
+                send=lambda m: asyncio.sleep(0, result=mid_events.append(m)),
+            )
+        assert mid_events[0]["status"] == 200
+        assert not any(e["type"] == "http.response.body" and e.get("more_body") is False for e in mid_events)
+        await app._cw_close()  # type: ignore[attr-defined]
+
+    run_async(_run())

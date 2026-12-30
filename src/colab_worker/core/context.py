@@ -115,8 +115,6 @@ class CompactionResult:
     stage: int
     est_tokens_before: int
     est_tokens_after: int
-    stage1_watermark: int
-    stage2_watermark: int
     reasoning_stripped: int = 0
     deduped_reads: int = 0
     trimmed_tool_outputs: int = 0
@@ -167,24 +165,32 @@ def _extract_read_file_key(args_raw: Any) -> tuple[str, Any, Any] | None:
     return (path, start_line, end_line)
 
 
-def _index_tool_calls(messages: Sequence[dict[str, Any]]) -> dict[str, tuple[str, tuple[str, Any, Any] | None]]:
-    index: dict[str, tuple[str, tuple[str, Any, Any] | None]] = {}
-    for msg in messages:
-        if msg.get("role") != "assistant":
-            continue
-        tool_calls = msg.get("tool_calls")
-        if not isinstance(tool_calls, list):
-            continue
-        for call in tool_calls:
-            if not isinstance(call, dict):
+def _index_tool_calls(messages: Sequence[dict[str, Any]]) -> dict[int, tuple[str, tuple[str, Any, Any] | None]]:
+    index: dict[int, tuple[str, tuple[str, Any, Any] | None]] = {}
+    current_calls: dict[str, tuple[str, tuple[str, Any, Any] | None]] = {}
+    for pos, msg in enumerate(messages):
+        role = msg.get("role")
+        if role == "assistant":
+            current_calls = {}
+            tool_calls = msg.get("tool_calls")
+            if not isinstance(tool_calls, list):
                 continue
-            call_id = call.get("id")
-            fn = call.get("function")
-            if not isinstance(call_id, str) or not isinstance(fn, dict):
-                continue
-            name = str(fn.get("name") or "")
-            read_key = _extract_read_file_key(fn.get("arguments")) if name == "read_file" else None
-            index[call_id] = (name, read_key)
+            for call in tool_calls:
+                if not isinstance(call, dict):
+                    continue
+                call_id = call.get("id")
+                fn = call.get("function")
+                if not isinstance(call_id, str) or not isinstance(fn, dict):
+                    continue
+                name = str(fn.get("name") or "")
+                read_key = _extract_read_file_key(fn.get("arguments")) if name == "read_file" else None
+                current_calls[call_id] = (name, read_key)
+        elif role == "tool":
+            call_id = msg.get("tool_call_id")
+            if isinstance(call_id, str) and call_id in current_calls:
+                index[pos] = current_calls[call_id]
+        else:
+            current_calls = {}
     return index
 
 
@@ -268,18 +274,55 @@ def _is_read_file_error_msg(msg: dict[str, Any]) -> bool:
 
 def _compute_last_read_pos(
     messages: Sequence[dict[str, Any]],
-    tool_index: dict[str, tuple[str, tuple[str, Any, Any] | None]],
+    tool_index: dict[int, tuple[str, tuple[str, Any, Any] | None]],
 ) -> dict[tuple[str, Any, Any], int]:
     last_read_pos: dict[tuple[str, Any, Any], int] = {}
     for idx, msg in enumerate(messages):
         if msg.get("role") != "tool":
             continue
-        call_id = msg.get("tool_call_id")
-        info = tool_index.get(call_id) if isinstance(call_id, str) else None
+        info = tool_index.get(idx)
         if info is not None and info[0] == "read_file" and info[1] is not None:
             if not _is_read_file_error_msg(msg):
                 last_read_pos[info[1]] = idx
     return last_read_pos
+
+
+def _trim_assistant_tool_call_args(msg: dict[str, Any], max_chars: int) -> tuple[dict[str, Any], int]:
+    tool_calls = msg.get("tool_calls")
+    if not isinstance(tool_calls, list):
+        return msg, 0
+    new_calls: list[Any] | None = None
+    trimmed = 0
+    for i, tc in enumerate(tool_calls):
+        if not isinstance(tc, dict):
+            if new_calls is not None:
+                new_calls.append(tc)
+            continue
+        fn = tc.get("function")
+        if isinstance(fn, dict):
+            args_str = fn.get("arguments")
+            if isinstance(args_str, str) and len(args_str) > max_chars:
+                stub = json.dumps(
+                    {"_truncated": True, "original_chars": len(args_str)},
+                    separators=(",", ":"),
+                )
+                if len(stub) < len(args_str):
+                    if new_calls is None:
+                        new_calls = list(tool_calls[:i])
+                    new_fn = dict(fn)
+                    new_fn["arguments"] = stub
+                    new_tc = dict(tc)
+                    new_tc["function"] = new_fn
+                    new_calls.append(new_tc)
+                    trimmed += 1
+                    continue
+        if new_calls is not None:
+            new_calls.append(tc)
+    if new_calls is None:
+        return msg, 0
+    updated = dict(msg)
+    updated["tool_calls"] = new_calls
+    return updated, trimmed
 
 
 def _apply_compaction_pass(
@@ -287,7 +330,7 @@ def _apply_compaction_pass(
     keep_recent_turns: int,
     head_chars: int,
     tail_chars: int,
-    tool_index: dict[str, tuple[str, tuple[str, Any, Any] | None]],
+    tool_index: dict[int, tuple[str, tuple[str, Any, Any] | None]],
     last_read_pos: dict[tuple[str, Any, Any], int],
     *,
     trim_non_tool: bool = False,
@@ -311,6 +354,7 @@ def _apply_compaction_pass(
             did_trim = False
             if trim_non_tool and isinstance(content, str):
                 trimmed_text, did_trim = _head_tail_trim(content, head_chars, tail_chars)
+            updated = msg
             if has_reasoning or did_trim:
                 updated = (
                     {k: v for k, v in msg.items() if k not in ("reasoning", "reasoning_content")}
@@ -322,14 +366,14 @@ def _apply_compaction_pass(
                     trimmed_outputs += 1
                 if has_reasoning:
                     reasoning_stripped += 1
-                compacted.append(updated)
-            else:
-                compacted.append(msg)
+            if trim_non_tool:
+                updated, arg_trimmed = _trim_assistant_tool_call_args(updated, head_chars + tail_chars)
+                trimmed_outputs += arg_trimmed
+            compacted.append(updated)
             continue
 
         if role == "tool":
-            call_id = msg.get("tool_call_id")
-            info = tool_index.get(call_id) if isinstance(call_id, str) else None
+            info = tool_index.get(idx)
             content = msg.get("content")
             if info is not None and info[0] == "read_file" and info[1] is not None:
                 read_key = info[1]
@@ -370,7 +414,7 @@ def _apply_compaction_pass(
 def _format_summary_entry(
     idx: int,
     msg: dict[str, Any],
-    tool_index: dict[str, tuple[str, tuple[str, Any, Any] | None]],
+    tool_info: tuple[str, tuple[str, Any, Any] | None] | None,
 ) -> str:
     role = str(msg.get("role") or "unknown").upper()
     parts: list[str] = [f"[{idx}] {role}"]
@@ -378,8 +422,7 @@ def _format_summary_entry(
     if role == "TOOL":
         call_id = msg.get("tool_call_id")
         if isinstance(call_id, str):
-            info = tool_index.get(call_id)
-            tool_name = info[0] if info is not None else str(msg.get("name") or "")
+            tool_name = tool_info[0] if tool_info is not None else str(msg.get("name") or "")
             if tool_name:
                 parts[0] += f" ({tool_name}, id={call_id})"
             else:
@@ -610,8 +653,8 @@ def build_compaction_summary_messages(
     tool_index = _index_tool_calls(middle_messages)
     handoff_flags = [_is_prior_handoff_message(msg) for msg in middle_messages]
     entries = [
-        _format_summary_entry(idx, msg, tool_index)
-        for idx, msg in enumerate(middle_messages, start=1)
+        _format_summary_entry(pos + 1, msg, tool_index.get(pos))
+        for pos, msg in enumerate(middle_messages)
     ]
     user_header = (
         f"Summarize the following {len(middle_messages)} earlier conversation message(s) "
@@ -669,13 +712,20 @@ def _trim_tail_tool_outputs(
     trimmed_tail: list[dict[str, Any]] = []
     trimmed_count = 0
     for msg in tail:
-        if msg.get("role") == "tool" and isinstance(msg.get("content"), str):
+        role = msg.get("role")
+        if role == "tool" and isinstance(msg.get("content"), str):
             trimmed, did_trim = _head_tail_trim(msg["content"], head_chars, tail_chars)
             if did_trim:
                 updated = dict(msg)
                 updated["content"] = trimmed
                 trimmed_tail.append(updated)
                 trimmed_count += 1
+                continue
+        elif role == "assistant":
+            updated, arg_trimmed = _trim_assistant_tool_call_args(msg, head_chars + tail_chars)
+            if arg_trimmed > 0:
+                trimmed_tail.append(updated)
+                trimmed_count += arg_trimmed
                 continue
         trimmed_tail.append(msg)
     return trimmed_tail, trimmed_count
@@ -714,8 +764,6 @@ async def compact_messages_async(
             stage=0,
             est_tokens_before=est_before,
             est_tokens_after=est_before,
-            stage1_watermark=stage1,
-            stage2_watermark=stage2,
             bytes_after=bytes_before,
         )
 
@@ -742,8 +790,6 @@ async def compact_messages_async(
             stage=1 if edited else 0,
             est_tokens_before=est_before,
             est_tokens_after=est_after,
-            stage1_watermark=stage1,
-            stage2_watermark=stage2,
             reasoning_stripped=r_stripped,
             deduped_reads=deduped,
             trimmed_tool_outputs=trimmed,
@@ -827,8 +873,6 @@ async def compact_messages_async(
                         stage=2,
                         est_tokens_before=est_before,
                         est_tokens_after=est_assembled,
-                        stage1_watermark=stage1,
-                        stage2_watermark=stage2,
                         reasoning_stripped=r_stripped,
                         deduped_reads=deduped,
                         trimmed_tool_outputs=trimmed + tail_trimmed,
@@ -873,8 +917,6 @@ async def compact_messages_async(
         stage=2,
         est_tokens_before=est_before,
         est_tokens_after=est_s2,
-        stage1_watermark=stage1,
-        stage2_watermark=stage2,
         reasoning_stripped=r2,
         deduped_reads=d2,
         trimmed_tool_outputs=t2,

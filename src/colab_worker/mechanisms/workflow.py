@@ -391,8 +391,6 @@ async def run_workflow(
     trajectory_writer: TrajectoryWriter | None = None,
     api_key: str | None = None,
     model: str | None = None,
-    on_log: Callable[[str], Any] | None = None,
-    on_phase: Callable[[str], Any] | None = None,
     hooks: RuntimeHooks | None = None,
 ) -> WorkflowResult:
     """Execute a top-level ``await`` workflow script over ``core.worker.run_worker``.
@@ -466,15 +464,11 @@ async def run_workflow(
             line = f"[phase] {current_phase}"
             logs.append(line)
             _emit({"event": "phase", "phase": current_phase, "conversation_id": conversation_id})
-            if on_phase is not None:
-                on_phase(current_phase)
 
         def _log(*items: Any) -> None:
             line = " ".join(str(item) for item in items)
             logs.append(line)
             _emit({"event": "log", "message": line, "phase": current_phase, "conversation_id": conversation_id})
-            if on_log is not None:
-                on_log(line)
 
         def _captured_print(
             *objects: Any,

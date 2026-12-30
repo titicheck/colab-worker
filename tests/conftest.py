@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Awaitable
 from pathlib import Path
 import subprocess
@@ -104,3 +105,21 @@ def init_git_repo(
     return subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True
     ).stdout.strip()
+
+
+def _create_win_junction(link: Path, target: Path) -> None:
+    proc = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"mklink /J failed: {proc.stdout} {proc.stderr}"
+
+
+def _remove_win_junction(link: Path) -> None:
+    if os.path.lexists(link):
+        try:
+            os.rmdir(link)
+        except OSError:
+            pass

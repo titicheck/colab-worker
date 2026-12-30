@@ -203,6 +203,8 @@ WINDOWS_RESERVED = frozenset(
         "PRN",
         "AUX",
         "NUL",
+        "CONIN$",
+        "CONOUT$",
         *(f"COM{i}" for i in range(1, 10)),
         *(f"LPT{i}" for i in range(1, 10)),
     }
@@ -266,7 +268,6 @@ restored_prefixes: set[str] = set()
 try:
     with tarfile.open(archive_path, "r:gz") as tf:
         # First pass streams and validates entries, staging files per target dir without touching live files.
-        has_prefixed = False
         file_keys: set[tuple[str, str]] = set()
         dir_keys: set[tuple[str, str]] = set()
         total_bytes = 0
@@ -286,8 +287,12 @@ try:
                 if m.type != tarfile.DIRTYPE:
                     raise ValueError(f"Unsafe root archive entry: {m.name!r}")
                 continue
-            if parts[0] in targets and len(parts) >= 2:
-                has_prefixed = True
+            if parts[0] not in targets:
+                raise ValueError(f"Unknown cache target prefix in archive entry rejected: {m.name!r}")
+            if len(parts) < 2:
+                if m.type == tarfile.DIRTYPE:
+                    continue
+                raise ValueError(f"Top-level non-directory archive entry rejected: {m.name!r}")
 
             is_dir = m.type == tarfile.DIRTYPE
             if is_dir:
@@ -300,8 +305,8 @@ try:
             if src is None:
                 raise ValueError(f"Unable to read regular archive entry: {m.name!r}")
 
-            # Stage into target dir if entry has a known target prefix and nested path, else triton_dir (same-FS zero-EXDEV).
-            stage_key = parts[0] if (parts[0] in targets and len(parts) >= 2) else "triton"
+            # Stage directly into target dir (same-FS zero-EXDEV).
+            stage_key = parts[0]
             if stage_key not in stage_dirs:
                 target_root = targets[stage_key]
                 os.makedirs(target_root, exist_ok=True)
@@ -327,15 +332,8 @@ try:
     commit_dirs: list[tuple[str, str]] = []
     commit_files: list[tuple[str, str, str]] = []
     for _raw_name, parts, mtype, stage_file in pending_entries:
-        if has_prefixed:
-            prefix = parts[0]
-            if prefix not in targets:
-                continue
-            rel_parts = parts[1:]
-        else:
-            # Fail-open backward compatibility for legacy flat Triton-only tarballs.
-            prefix = "triton"
-            rel_parts = parts
+        prefix = parts[0]
+        rel_parts = parts[1:]
 
         if not rel_parts:
             continue
@@ -357,6 +355,8 @@ try:
         else:
             if entry_key in dir_keys:
                 raise ValueError(f"Archive file-vs-directory collision at: {prefix}/{'/'.join(rel_parts)!r}")
+            if entry_key in file_keys:
+                raise ValueError(f"Duplicate archive entry rejected: {prefix}/{'/'.join(rel_parts)!r}")
             file_keys.add(entry_key)
             dest = _assert_safe_dest(base_real, rel_parts, is_dir=False)
             assert stage_file is not None
@@ -437,7 +437,7 @@ def canonical_json_or_str(raw: str):
 
 def int_or_str(raw: str):
     text = str(raw or "").strip()
-    if text.isdigit():
+    if text.isascii() and text.isdigit():
         return int(text)
     return text
 

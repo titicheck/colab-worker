@@ -19,5 +19,5 @@ Because open-weight models routinely emit minor argument formatting drift (case/
 
 ## Consequences
 
-- Tool security boundaries (path jail, Permission Mode allowlists, command timeouts) remain strictly fail-closed, while argument formatting stays tolerant and normalized.
+- Tool execution guardrails (path jail, caller-declared Permission Mode allowlists, and command timeouts) remain strictly fail-closed to prevent accidental mutations and enforce declared execution scope on trusted operator environments (see ADR-0000), while argument formatting stays tolerant and normalized.
 - External ecosystems (filesystems, GitHub, browsers, databases, code outline servers) plug in without custom protocol code or core changes.

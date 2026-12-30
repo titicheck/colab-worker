@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from colab_worker.core.client import ClientConfig, InferenceClient, ProfileRegistry
+from colab_worker.core.schema import parse_json_strict
 from colab_worker.core.tools.builtins import ProcessTracker, ShellMode, _is_within_root
 from colab_worker.core.tools.registry import ALL_PERMISSION_MODES, PermissionMode
 from colab_worker.core.trajectory import TrajectoryWriter
@@ -70,7 +71,6 @@ class _LocalJobEntry:
 
 
 ATTEMPT_RESET_FIELDS: dict[str, Any] = {
-    "worktree_error": None,
     "patch_path": None,
     "changed_files": (),
     "error": None,
@@ -126,10 +126,6 @@ def _job_key(job_dir: Path) -> str:
     return os.path.normcase(os.path.realpath(str(job_dir)))
 
 
-def _reject_json_constant(constant: str) -> Any:
-    raise ValueError(f"Non-RFC-8259 JSON constant: {constant}")
-
-
 def _normalize_tokens(tokens: Mapping[str, Any] | None) -> dict[str, int]:
     src = tokens if isinstance(tokens, Mapping) else {}
     out: dict[str, int] = {}
@@ -138,9 +134,11 @@ def _normalize_tokens(tokens: Mapping[str, Any] | None) -> dict[str, int]:
         if raw is None:
             out[key] = 0
             continue
-        if isinstance(raw, bool):
-            raise TypeError(f"Token count {key!r} must be an integer, not bool.")
-        out[key] = int(raw)
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise TypeError(f"Token count {key!r} must be an integer, got {type(raw).__name__}.")
+        if raw < 0:
+            raise ValueError(f"Token count {key!r} must be non-negative, got {raw!r}.")
+        out[key] = raw
     return out
 
 
@@ -209,10 +207,7 @@ def _read_valid_result(
     if not result_path.is_file():
         return "missing", None
     try:
-        data = json.loads(
-            result_path.read_text(encoding="utf-8"),
-            parse_constant=_reject_json_constant,
-        )
+        data = parse_json_strict(result_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, ValueError):
         return "corrupt", None
     if not isinstance(data, dict):
@@ -667,9 +662,15 @@ class JobRuntime:
     ) -> None:
         self.base_url = base_url
         env_profile = os.environ.get("COLAB_WORKER_PROFILE_ENV", "").strip()
-        self.profile_env: Path | None = (
-            Path(profile_env) if profile_env is not None else (Path(env_profile) if env_profile else None)
-        )
+        if profile_env is not None:
+            cleaned_profile = profile_env.strip() if isinstance(profile_env, str) else profile_env
+            self.profile_env: Path | None = (
+                Path(cleaned_profile)
+                if cleaned_profile
+                else (Path(env_profile) if env_profile else None)
+            )
+        else:
+            self.profile_env = Path(env_profile) if env_profile else None
         self.shell_mode: ShellMode | None = shell_mode
         self._explicit_compress_requests: bool | None = (
             None if compress_requests is None else bool(compress_requests)
@@ -1021,7 +1022,7 @@ class JobRuntime:
         if payload_to_write is not None:
             try:
                 _atomic_write_json(job_dir / "result.json", dict(payload_to_write))
-            except ValueError as exc:
+            except (ValueError, TypeError, RecursionError) as exc:
                 err_msg = f"Result payload is not valid RFC-8259 JSON: {exc}"
                 fresh["state"] = "error"
                 fresh["error"] = err_msg
@@ -1900,10 +1901,7 @@ class JobRuntime:
                 if cur is not None and cur.cancelling() > 0:
                     raise
         elif active is not None:
-            meta = self.status(job_id, run_root=run_root)
-            while meta.get("state") == "running":
-                await asyncio.sleep(_LOCAL_POLL_INTERVAL_S)
-                meta = self.status(job_id, run_root=run_root)
+            raise RuntimeError(f"Local job {job_id!r} is owned by another event loop.")
         else:
             meta = self.status(job_id, run_root=run_root)
             if meta.get("plane") == "remote" and meta.get("state") == "running":
@@ -2116,8 +2114,6 @@ class JobRuntime:
             }
             next_meta.pop("worktree_error", None)
             for _field, _val in ATTEMPT_RESET_FIELDS.items():
-                if _field == "worktree_error":
-                    continue
                 next_meta[_field] = [] if _val == () else _val
 
             if meta.get("plane") == "remote":
@@ -2215,46 +2211,17 @@ class JobRuntime:
             if target_attempt_id is not None and active.attempt_id != target_attempt_id:
                 return self._load_meta(job_dir)
             current_loop = asyncio.get_running_loop()
+            if active.loop is not current_loop:
+                raise RuntimeError(f"Local job {job_id!r} is owned by another event loop.")
             active.tracker.kill_all()
-            if active.loop is current_loop:
-                active.task.cancel()
-                try:
-                    await active.task
-                except asyncio.CancelledError:
-                    cur = asyncio.current_task()
-                    if cur is not None and cur.cancelling() > 0:
-                        raise
-                return self._load_meta(job_dir)
-            if active.loop.is_running() and not active.loop.is_closed():
-                try:
-                    active.loop.call_soon_threadsafe(active.task.cancel)
-                except RuntimeError:
-                    pass
-            deadline = time.monotonic() + _CROSS_PROC_CANCEL_GRACE_S
-            while time.monotonic() < deadline:
-                cur_meta = self._load_meta(job_dir)
-                if cur_meta.get("attempt_id") != target_attempt_id:
-                    return cur_meta
-                if cur_meta.get("state") in _TERMINAL_STATES:
-                    return cur_meta
-                await asyncio.sleep(_CROSS_PROC_CANCEL_POLL_S)
-            cur_meta = self._load_meta(job_dir)
-            if cur_meta.get("attempt_id") != target_attempt_id:
-                return cur_meta
-            if cur_meta.get("state") in _TERMINAL_STATES:
-                return cur_meta
-            if self._get_active_local_entry(job_dir) is None:
-                updated = self._commit_terminal_if_current(
-                    job_dir,
-                    expected_attempt_id=target_attempt_id,
-                    terminal_state="cancelled",
-                    error_kind="cancelled",
-                    error_message="Job cancelled.",
-                )
-                return updated if updated is not None else cur_meta
-            raise RuntimeError(
-                f"Local job {job_id!r} could not be confirmed terminated across event loops."
-            )
+            active.task.cancel()
+            try:
+                await active.task
+            except asyncio.CancelledError:
+                cur = asyncio.current_task()
+                if cur is not None and cur.cancelling() > 0:
+                    raise
+            return self._load_meta(job_dir)
 
         if meta.get("plane") == "remote":
             if self.remote_runner is None:

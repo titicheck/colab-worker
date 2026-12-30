@@ -13,13 +13,16 @@ import pytest
 from conftest import run_async
 
 from colab_worker import __version__
+from colab_worker.core import client as client_mod
 from colab_worker.core.client import (
     DEFAULT_GZIP_COMPRESSLEVEL,
     DEFAULT_GZIP_MIN_BYTES,
+    ChatResponse,
     ClientConfig,
     ClientHTTPStatusError,
     ClientTimeoutError,
     InferenceClient,
+    ModelInfo,
     PresetSpec,
     ProfileRegistry,
     _as_nonbool_int,
@@ -286,14 +289,14 @@ def test_client_unified_timeout_defaults_and_budget_saturated_tolerance(delta: i
     resp = _build_chat_response(
         content="ok", reasoning="r", tool_calls=[], finish_reason="stop",
         usage={"prompt_tokens": 10, "completion_tokens": 20, "completion_tokens_details": {"reasoning_tokens": 16384 - delta}},
-        budget_requested=16384, budget_effective=16384, budget_clamped=False, latency_s=0.1,
+        budget_effective=16384, latency_s=0.1,
     )
     assert resp.budget_saturated is expected
 
     resp_none = _build_chat_response(
         content="ok", reasoning="r", tool_calls=[], finish_reason="stop",
         usage={"prompt_tokens": 10, "completion_tokens": 20, "completion_tokens_details": {"reasoning_tokens": 16384}},
-        budget_requested=None, budget_effective=None, budget_clamped=False, latency_s=0.1,
+        budget_effective=None, latency_s=0.1,
     )
     assert resp_none.budget_saturated is False
 
@@ -423,7 +426,7 @@ def test_client_leaf_helpers_t14_preferred_model_and_strict_json(tmp_path: Path)
     resp_obj = _build_chat_response(
         content="", reasoning="", tool_calls=[], finish_reason="stop",
         usage={"prompt_tokens": True, "completion_tokens": "bad", "completion_tokens_details": {"reasoning_tokens": True}},
-        budget_requested=None, budget_effective=None, budget_clamped=False, latency_s=0.1,
+        budget_effective=None, latency_s=0.1,
     )
     assert (resp_obj.prompt_tokens, resp_obj.completion_tokens, resp_obj.reasoning_tokens) == (0, 0, 0)
 
@@ -628,5 +631,136 @@ def test_client_sse_keepalive_comments_do_not_reset_data_timeout() -> None:
             with pytest.raises(ClientTimeoutError) as exc_info:
                 await c.chat([{"role": "user", "content": "wait"}], preset="p-test")
             assert exc_info.value.stage == "first_token"
+
+    run_async(_run())
+
+
+def test_client_tool_slot_remap_and_removed_fields() -> None:
+    assert "raw" not in ModelInfo.__dataclass_fields__
+    assert "budget_requested" not in ChatResponse.__dataclass_fields__
+    assert "budget_clamped" not in ChatResponse.__dataclass_fields__
+
+    acc: dict[int, dict[str, Any]] = {}
+    slot_map: dict[int, int] = {}
+    _merge_tool_call_delta(
+        acc,
+        [{"index": 0, "id": "tc-a", "function": {"name": "read_file", "arguments": '{"a":'}}],
+        slot_map,
+    )
+    _merge_tool_call_delta(
+        acc,
+        [{"index": 0, "id": "tc-b", "function": {"name": "grep", "arguments": '{"b":'}}],
+        slot_map,
+    )
+    _merge_tool_call_delta(
+        acc,
+        [{"index": 0, "function": {"arguments": "1}"}}],
+        slot_map,
+    )
+    _merge_tool_call_delta(
+        acc,
+        [{"index": 0, "id": "tc-a", "function": {"arguments": "2}"}}],
+        slot_map,
+    )
+    assert acc[0]["id"] == "tc-a" and acc[0]["function"]["arguments"] == '{"a":2}'
+    assert acc[1]["id"] == "tc-b" and acc[1]["function"]["arguments"] == '{"b":1}'
+
+
+def test_client_post_stream_json_and_sse_byte_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(client_mod, "_MAX_JSON_RESPONSE_BYTES", 128)
+    reg = _single_preset_reg()
+
+    async def _run() -> None:
+        # Non-stream JSON returned on stream=True enforces _MAX_JSON_RESPONSE_BYTES.
+        def _big_json_handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/models"):
+                return _models_resp()
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                content=b'{"choices":[{"message":{"content":"' + (b"x" * 200) + b'"}}]}',
+            )
+
+        async with InferenceClient(
+            ClientConfig(base_url="http://mock/v1", stream=True, transport_max_retries=0),
+            registry=reg,
+            transport=httpx.MockTransport(_big_json_handler),
+        ) as c:
+            with pytest.raises(RuntimeError, match="exceeded 128 bytes"):
+                await c.chat([{"role": "user", "content": "hi"}], preset="p-test", model="m")
+
+        # Oversized single SSE line fails before UTF-8 decode.
+        def _oversized_line_handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_ChunkStream([b"data: " + (b"\xff" * 200)]),
+            )
+
+        async with InferenceClient(
+            ClientConfig(base_url="http://mock/v1", stream=True, transport_max_retries=0),
+            registry=reg,
+            transport=httpx.MockTransport(_oversized_line_handler),
+        ) as c:
+            with pytest.raises(RuntimeError, match="exceeded 128 bytes"):
+                await c.chat([{"role": "user", "content": "hi"}], preset="p-test", model="m")
+
+        # Cumulative delta byte cap stops multi-chunk streams that fit per line.
+        delta_chunks = [
+            b'data: {"choices":[{"delta":{"content":"' + (b"a" * 50) + b'"}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"' + (b"b" * 50) + b'"}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"' + (b"c" * 50) + b'"}}]}\n',
+            b"data: [DONE]\n",
+        ]
+
+        async with InferenceClient(
+            ClientConfig(base_url="http://mock/v1", stream=True, transport_max_retries=0),
+            registry=reg,
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=_ChunkStream(delta_chunks),
+                )
+            ),
+        ) as c:
+            with pytest.raises(RuntimeError, match="exceeded 128 bytes"):
+                await c.chat([{"role": "user", "content": "hi"}], preset="p-test", model="m")
+
+        # [DONE] breaks both inner and outer loops immediately even with trailing invalid JSON.
+        done_trailing = [
+            b'data: {"choices":[{"delta":{"content":"ok"}}]}\r\n'
+            b"data: [DONE]\r\n"
+            b"data: {not-valid-json\r\n"
+        ]
+        async with InferenceClient(
+            ClientConfig(base_url="http://mock/v1", stream=True, transport_max_retries=0),
+            registry=reg,
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=_ChunkStream(done_trailing),
+                )
+            ),
+        ) as c:
+            resp = await c.chat([{"role": "user", "content": "hi"}], preset="p-test", model="m")
+            assert resp.content == "ok"
+
+        # EOF flushes trailing line without newline before truncation check.
+        eof_no_nl = [b'data: {"choices":[{"delta":{"content":"tail"},"finish_reason":"stop"}]}']
+        async with InferenceClient(
+            ClientConfig(base_url="http://mock/v1", stream=True, transport_max_retries=0),
+            registry=reg,
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=_ChunkStream(eof_no_nl),
+                )
+            ),
+        ) as c:
+            resp = await c.chat([{"role": "user", "content": "hi"}], preset="p-test", model="m")
+            assert resp.content == "tail" and resp.finish_reason == "stop"
 
     run_async(_run())

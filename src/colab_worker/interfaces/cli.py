@@ -63,7 +63,7 @@ def _canonical_json_or_str(raw: str) -> Any:
 
 def _int_or_str(raw: str | int | None) -> int | str:
     text = str(raw if raw is not None else "").strip()
-    if text.isdigit():
+    if text.isascii() and text.isdigit():
         return int(text)
     return text
 

@@ -16,8 +16,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -45,10 +46,13 @@ _WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
         "PRN",
         "AUX",
         "NUL",
+        "CONIN$",
+        "CONOUT$",
         *(f"COM{i}" for i in range(1, 10)),
         *(f"LPT{i}" for i in range(1, 10)),
     }
 )
+_DETACH_READY_TIMEOUT_S = 30.0
 
 _CHILD: subprocess.Popen[bytes] | None = None
 _CANCELLED_SIG: int | None = None
@@ -280,6 +284,9 @@ def extract_archive_safely(
     total_bytes = 0
     member_count = 0
 
+    def _fold_key(s: str) -> str:
+        return s.lower() if sys.platform == "darwin" else os.path.normcase(s)
+
     with tempfile.TemporaryDirectory(dir=dest_real, prefix=".cw_stage_") as stage_dir:
         with tarfile.open(archive_path, "r:gz") as tf:
             for idx, member in enumerate(tf):
@@ -298,9 +305,9 @@ def extract_archive_safely(
                     continue
 
                 parts = norm_rel.split("/")
-                rel_key = os.path.normcase(norm_rel)
+                rel_key = _fold_key(norm_rel)
                 ancestor_keys = [
-                    os.path.normcase("/".join(parts[:i])) for i in range(1, len(parts))
+                    _fold_key("/".join(parts[:i])) for i in range(1, len(parts))
                 ]
                 for anc_key in ancestor_keys:
                     if anc_key in file_keys:
@@ -316,6 +323,8 @@ def extract_archive_safely(
 
                 if rel_key in dir_keys:
                     raise ValueError(f"Archive file-vs-directory collision at: {norm_rel!r}")
+                if rel_key in file_keys:
+                    raise ValueError(f"Duplicate archive entry rejected: {norm_rel!r}")
                 if member.size > max_file_bytes:
                     raise ValueError(
                         f"Archive entry {norm_rel!r} exceeded max_file_bytes={max_file_bytes}."
@@ -369,16 +378,26 @@ def extract_archive_safely(
     return extracted
 
 
+def _build_clean_git_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return environment stripped of ambient ``GIT_*`` vars with safe defaults."""
+    source = os.environ if base_env is None else base_env
+    env = {k: v for k, v in source.items() if not k.upper().startswith("GIT_")}
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
 def _run_git_text(
     ws: Path,
     args: Sequence[str],
     *,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    effective_env = _build_clean_git_env() if env is None else env
     return subprocess.run(
         ["git", *args],
         cwd=str(ws),
-        env=env,
+        env=effective_env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -394,10 +413,11 @@ def _run_git_bytes(
     env: dict[str, str] | None = None,
     input_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
+    effective_env = _build_clean_git_env() if env is None else env
     return subprocess.run(
         ["git", *args],
         cwd=str(ws),
-        env=env,
+        env=effective_env,
         input=input_bytes,
         capture_output=True,
         check=False,
@@ -443,8 +463,7 @@ def export_git_patch(
             f"Workspace {ws} has no valid local git HEAD for patch export against {base_commit!r}."
         )
 
-    git_env = dict(os.environ)
-    git_env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    git_env = _build_clean_git_env()
 
     status_proc = _run_git_text(
         ws,
@@ -462,15 +481,6 @@ def export_git_patch(
                 pass
         return False, None, []
 
-    idx_proc = _run_git_text(ws, ["rev-parse", "--git-path", "index"], env=git_env)
-    if idx_proc.returncode != 0:
-        raise RuntimeError(f"git rev-parse --git-path index failed: {idx_proc.stderr.strip()}")
-    raw_idx = idx_proc.stdout.strip()
-    if not raw_idx:
-        raise RuntimeError("git rev-parse --git-path index returned empty path.")
-    raw_path = Path(raw_idx)
-    idx_abs = raw_path if raw_path.is_absolute() else (ws / raw_path)
-
     tmp_path: Path | None = None
     tmp_fh: Any = None
     total_bytes = 0
@@ -478,44 +488,19 @@ def export_git_patch(
         tmp_idx = Path(tmp_idx_dir) / "index"
         idx_env = dict(git_env)
         idx_env["GIT_INDEX_FILE"] = str(tmp_idx)
-        if idx_abs.is_file():
-            shutil.copy2(idx_abs, tmp_idx)
-        else:
-            rt_proc = _run_git_bytes(ws, ["read-tree", "HEAD"], env=idx_env)
-            if rt_proc.returncode != 0:
-                err = rt_proc.stderr.decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"git read-tree HEAD failed: {err}")
+        rt_proc = _run_git_bytes(ws, ["read-tree", base_commit], env=idx_env)
+        if rt_proc.returncode != 0:
+            err = rt_proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git read-tree {base_commit} failed: {err}")
 
+        # Pass 1: untracked non-ignored files (without -f).
         untracked_proc = _run_git_bytes(
             ws, ["ls-files", "--others", "--exclude-standard", "-z"], env=idx_env
         )
         if untracked_proc.returncode != 0:
             err = untracked_proc.stderr.decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"git ls-files --others failed: {err}")
-
-        del_proc = _run_git_bytes(
-            ws,
-            [
-                "-c",
-                "diff.relative=false",
-                "diff",
-                "--cached",
-                "--diff-filter=D",
-                "--name-only",
-                "-z",
-                "--no-ext-diff",
-                "--no-textconv",
-                base_commit,
-            ],
-            env=idx_env,
-        )
-        if del_proc.returncode != 0:
-            err = del_proc.stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"git diff --cached --diff-filter=D failed: {err}")
-        staged_deleted = {p for p in (del_proc.stdout or b"").split(b"\0") if p}
-        untracked_paths = [
-            p for p in (untracked_proc.stdout or b"").split(b"\0") if p and p not in staged_deleted
-        ]
+        untracked_paths = [p for p in (untracked_proc.stdout or b"").split(b"\0") if p]
         if untracked_paths:
             untracked_bytes = b"\0".join(untracked_paths) + b"\0"
             add_proc = _run_git_bytes(
@@ -533,6 +518,53 @@ def export_git_patch(
             if add_proc.returncode != 0:
                 err = add_proc.stderr.decode("utf-8", errors="replace").strip()
                 raise RuntimeError(f"git add -N failed: {err}")
+
+        # Pass 2: committed-since-base added files (e.g., force-added ignored files) still on disk.
+        if head_sha != base_commit:
+            dt_proc = _run_git_bytes(
+                ws,
+                [
+                    "-c",
+                    "diff.relative=false",
+                    "diff-tree",
+                    "-r",
+                    "--no-renames",
+                    "--name-only",
+                    "--diff-filter=A",
+                    "-z",
+                    base_commit,
+                    head_sha,
+                ],
+                env=idx_env,
+            )
+            if dt_proc.returncode != 0:
+                err = dt_proc.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"git diff-tree failed: {err}")
+            committed_added: list[bytes] = []
+            for raw_p in (dt_proc.stdout or b"").split(b"\0"):
+                if not raw_p:
+                    continue
+                rel = raw_p.decode("utf-8", errors="surrogateescape")
+                full = ws / rel
+                if os.path.lexists(full) and (os.path.islink(full) or not os.path.isdir(full)):
+                    committed_added.append(raw_p)
+            if committed_added:
+                add_f_proc = _run_git_bytes(
+                    ws,
+                    [
+                        "--literal-pathspecs",
+                        "add",
+                        "-f",
+                        "-N",
+                        "--pathspec-from-file=-",
+                        "--pathspec-file-nul",
+                    ],
+                    env=idx_env,
+                    input_bytes=b"\0".join(committed_added) + b"\0",
+                )
+                if add_f_proc.returncode != 0:
+                    err = add_f_proc.stderr.decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(f"git add -f -N failed: {err}")
 
         names_proc = _run_git_bytes(
             ws,
@@ -810,11 +842,39 @@ def main(argv: Sequence[str] | None = None) -> int:
             **popen_kwargs,
         )
         assert proc.stdout is not None and proc.stderr is not None
-        line = proc.stdout.readline()
-        if line.strip() == b"READY":
+        line_box: list[bytes] = [b""]
+
+        def _read_ready() -> None:
+            try:
+                assert proc.stdout is not None
+                line_box[0] = proc.stdout.readline(64)
+            except (ValueError, OSError):
+                pass
+
+        reader = threading.Thread(target=_read_ready, daemon=True)
+        reader.start()
+        reader.join(timeout=_DETACH_READY_TIMEOUT_S)
+        if not reader.is_alive() and line_box[0].strip() == b"READY":
             proc.stdout.close()
             proc.stderr.close()
             return 0
+        if reader.is_alive():
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+            reader.join(timeout=1.0)
+            proc.stdout.close()
+            proc.stderr.close()
+            sys.stderr.write(
+                f"Detached child did not emit READY within {_DETACH_READY_TIMEOUT_S}s.\n"
+            )
+            sys.stderr.flush()
+            return 1
         try:
             proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:

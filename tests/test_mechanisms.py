@@ -479,7 +479,7 @@ def test_dispatch_cancel_order_ctx_flush_kbi_parallel_and_usage_sink(
         async def _fake_run_worker(**kwargs: Any) -> WorkerResult:
             nonlocal call_n
             call_n += 1
-            ws = WorkerSummary(operator="op", turns=[TurnMetrics(operator="op", prompt_tokens=10, completion_tokens=5)], compaction_prompt_tokens=40, compaction_completion_tokens=20, compaction_reasoning_tokens=3)
+            ws = WorkerSummary(operator="op", turns=[TurnMetrics(prompt_tokens=10, completion_tokens=5)], compaction_prompt_tokens=40, compaction_completion_tokens=20, compaction_reasoning_tokens=3)
             if kwargs["hooks"].on_summary is not None:
                 kwargs["hooks"].on_summary(ws)
             if call_n == 3:
@@ -575,3 +575,44 @@ def test_api_key_propagation_empty_wall_and_runtime_hooks(tmp_path: Path) -> Non
         assert sum(1 for e in events if e.get("event") == "turn") == 3
 
     run_async(_run())
+
+
+def test_mechanism_context_close_error_and_workflow_removed_callbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inspect
+
+    # M8: on_log / on_phase removed from run_workflow signature.
+    sig = inspect.signature(run_workflow)
+    assert "on_log" not in sig.parameters
+    assert "on_phase" not in sig.parameters
+
+    # LF-01: primary exception is not masked when owned writer.close() raises OSError;
+    # clean exit still surfaces OSError from writer.close().
+    orig_close = TrajectoryWriter.close
+
+    def _boom_close(self: Any) -> None:
+        orig_close(self)
+        raise OSError("disk full on close")
+
+    monkeypatch.setattr(TrajectoryWriter, "close", _boom_close)
+
+    async def _primary_error() -> None:
+        async with dispatch_mod.mechanism_context(
+            "http://127.0.0.1:8799/v1",
+            trajectory_path=tmp_path / "t1.jsonl",
+        ):
+            raise RuntimeError("primary failure")
+
+    with pytest.raises(RuntimeError, match="primary failure"):
+        run_async(_primary_error())
+
+    async def _clean_exit() -> None:
+        async with dispatch_mod.mechanism_context(
+            "http://127.0.0.1:8799/v1",
+            trajectory_path=tmp_path / "t2.jsonl",
+        ):
+            pass
+
+    with pytest.raises(OSError, match="disk full on close"):
+        run_async(_clean_exit())

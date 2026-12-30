@@ -39,6 +39,7 @@ from colab_worker.core.tools.builtins import _ACTIVE_PROCESS_TRACKER, ProcessTra
 from colab_worker.core.trajectory import WorkerSummary
 from colab_worker.core.worker import (
     METRIC_WAITING,
+    MetricsSnapshot,
     RuntimeHooks,
     WorkerResult,
     _canonical_call_key,
@@ -1241,7 +1242,7 @@ def test_w3_worker_policy_codec_and_small_context_cap(
 
     async def _force_summary(messages: Any, _mml: int, _mt: int, _est: Any, _pol: Any = None, **kwargs: Any) -> Any:
         await kwargs["summarizer"]([{"role": "user", "content": "summarize"}], kwargs["summary_output_reserve"])
-        return CompactionResult(messages=messages, edited=False, stage=2, est_tokens_before=100, est_tokens_after=50, stage1_watermark=100, stage2_watermark=120, bytes_after=100)
+        return CompactionResult(messages=messages, edited=False, stage=2, est_tokens_before=100, est_tokens_after=50, bytes_after=100)
 
     monkeypatch.setattr(worker_mod, "compact_messages_async", _force_summary)
     _run_case(8192, 8192, thinking=4096)
@@ -1323,3 +1324,83 @@ def test_instructions_sanitize_finish_closure_and_frozen_resume_prefix(tmp_path:
     run_async(_run())
     assert all("messages" not in e for e in _read_jsonl(traj_path))
     assert any("messages" in ev for ev in hook_events)
+
+
+def test_metrics_policy_overflow_and_streaming_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert "fetched_at" not in MetricsSnapshot.__dataclass_fields__
+
+    # SEAM-04: huge ints that overflow float() raise ValueError, not OverflowError.
+    with pytest.raises(ValueError, match="refresh_interval_s"):
+        ConcurrencyPolicy.from_dict({"refresh_interval_s": 10**400})
+    with pytest.raises(ValueError, match="kv_pause_threshold"):
+        ConcurrencyPolicy.from_dict({"kv_pause_threshold": 10**400})
+
+    # S1:DEF-12: overflowing multi-series sums return None instead of OverflowError.
+    overflow_waiting = (
+        'vllm:num_requests_waiting{e="0"} 1e308\n'
+        'vllm:num_requests_waiting{e="1"} 1e308\n'
+    )
+    assert parse_vllm_metrics(overflow_waiting) is None
+    overflow_running = (
+        'vllm:kv_cache_usage_perc{e="0"} 0.2\n'
+        'vllm:num_requests_running{e="0"} 1e308\n'
+        'vllm:num_requests_running{e="1"} 1e308\n'
+    )
+    assert parse_vllm_metrics(overflow_running) is None
+
+    async def _run() -> None:
+        # Streaming past >2 MiB of non-target metrics and >64 KiB non-target line,
+        # plus trailing target metric line WITHOUT trailing newline (L3-SEAM-05).
+        noise_block = ("other_metric{label=\"v\"} 1\n" * 64)
+        huge_line = "ignored_big_line " + ("z" * (70 * 1024)) + "\n"
+        payload_ok = (
+            huge_line
+            + (noise_block * 1800)  # >2.5 MiB
+            + 'vllm:kv_cache_usage_perc{engine="0"} 0.65\n'
+            + 'vllm:num_requests_waiting{engine="0"} 2'
+        ).encode("utf-8")
+        assert len(payload_ok) > 2 * 1024 * 1024
+
+        now = 0.0
+        ctrl = AdaptiveConcurrencyController(
+            "http://127.0.0.1:8899/v1",
+            ConcurrencyPolicy(refresh_interval_s=1.0, min_concurrency=0),
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, headers={"content-type": "text/plain"}, content=payload_ok)
+            ),
+            clock_fn=lambda: now,
+        )
+        status, snap = await ctrl._fetch_metrics()
+        assert status == "ok" and snap is not None
+        assert snap.kv_cache_usage == pytest.approx(0.65)
+        assert snap.requests_waiting == 2
+        await ctrl.aclose()
+
+        # Oversized target line (>64 KiB) returns transient even before metrics_available=True.
+        oversized_target = (f'{METRIC_KV_USAGE}{{"pad":"' + ("a" * (65 * 1024)) + '"} 0.5\n').encode("utf-8")
+        ctrl2 = AdaptiveConcurrencyController(
+            "http://127.0.0.1:8898/v1",
+            ConcurrencyPolicy(refresh_interval_s=1.0, min_concurrency=0),
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, headers={"content-type": "text/plain"}, content=oversized_target)
+            ),
+        )
+        status2, snap2 = await ctrl2._fetch_metrics()
+        assert status2 == "transient" and snap2 is None
+        await ctrl2.aclose()
+
+        # Stream exceeding _MAX_METRICS_STREAM_BYTES returns transient when metrics_available=True.
+        monkeypatch.setattr(worker_mod, "_MAX_METRICS_STREAM_BYTES", 1024)
+        ctrl3 = AdaptiveConcurrencyController(
+            "http://127.0.0.1:8897/v1",
+            ConcurrencyPolicy(refresh_interval_s=1.0, min_concurrency=0),
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, headers={"content-type": "text/plain"}, content=b"x" * 2048)
+            ),
+        )
+        ctrl3._metrics_available = True
+        status3, snap3 = await ctrl3._fetch_metrics()
+        assert status3 == "transient" and snap3 is None
+        await ctrl3.aclose()
+
+    run_async(_run())

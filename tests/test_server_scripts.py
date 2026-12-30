@@ -618,8 +618,19 @@ def test_cache_sync_roundtrip_safety_unified_py_and_tmp_skip(tmp_path: Path) -> 
     for d in (t_dir, f_dir, i_dir):
         d.mkdir()
 
-    # Reject unsafe entry names & reserved names with trailing space before extension.
-    for bad_name in ("./C:foo", "a.txt:stream", "CON.txt", "trail.", "bad\x01name", "con .txt", "nul .log", "triton/aux .bin"):
+    # Reject unsafe entry names, reserved device names (incl. CONIN$/CONOUT$), and legacy flat paths.
+    for bad_name in (
+        "./C:foo",
+        "a.txt:stream",
+        "CON.txt",
+        "trail.",
+        "bad\x01name",
+        "con .txt",
+        "nul .log",
+        "triton/aux .bin",
+        "triton/CONIN$",
+        "triton/CONOUT$",
+    ):
         bad_arch = _write_tar_gz(tmp_path / f"bad_{abs(hash(bad_name))}.tar.gz", [(bad_name, b"x")])
         assert _ext(bad_arch, t_dir, f_dir, i_dir).returncode != 0, f"expected reject for {bad_name!r}"
 
@@ -635,29 +646,72 @@ def test_cache_sync_roundtrip_safety_unified_py_and_tmp_skip(tmp_path: Path) -> 
     assert res_trunc.returncode != 0 and res_trunc.stdout.strip() == ""
     assert not (t_dir / "should_not_appear.bin").exists()
 
-    # .triton/legacy.bin preserved (NOT stripped).
+    # F3-03: Unknown prefix (.triton/legacy.bin) rejected fail-closed with zero writes.
+    t0, f0, i0 = tmp_path / "t0", tmp_path / "f0", tmp_path / "i0"
+    for d in (t0, f0, i0):
+        d.mkdir()
     dot_arch = _write_tar_gz(tmp_path / "dot_triton.tar.gz", [(".triton/legacy.bin", b"abc")])
-    res_dot = _ext(dot_arch, t_dir, f_dir, i_dir)
-    assert res_dot.returncode == 0 and res_dot.stdout.strip() == "triton"
-    assert (t_dir / ".triton" / "legacy.bin").read_bytes() == b"abc"
+    res_dot = _ext(dot_arch, t0, f0, i0)
+    assert res_dot.returncode != 0
+    assert list(t0.iterdir()) == [] and list(f0.iterdir()) == [] and list(i0.iterdir()) == []
 
-    # Flat tarball containing top-level regular files named torchinductor/flashinfer.
+    # F3-03: Top-level non-directory regular files named torchinductor/flashinfer rejected fail-closed.
     t1, f1, i1 = tmp_path / "t1", tmp_path / "f1", tmp_path / "i1"
     for d in (t1, f1, i1):
         d.mkdir()
     arch1 = _write_tar_gz(tmp_path / "flat_names.tar.gz", [("torchinductor", b"TI_BYTES"), ("flashinfer", b"FI_BYTES")])
-    assert _ext(arch1, t1, f1, i1).returncode == 0
-    assert (t1 / "torchinductor").read_bytes() == b"TI_BYTES"
-    assert (t1 / "flashinfer").read_bytes() == b"FI_BYTES"
-    assert list(f1.iterdir()) == [] and list(i1.iterdir()) == []
+    assert _ext(arch1, t1, f1, i1).returncode != 0
+    assert list(t1.iterdir()) == [] and list(f1.iterdir()) == [] and list(i1.iterdir()) == []
 
-    # Legacy flat tarball with empty triton/ dir alongside flat foo.cubin.
+    # F3-03: Legacy flat foo.cubin alongside triton/ rejected fail-closed; valid prefixed archive passes.
     t2, f2, i2 = tmp_path / "t2", tmp_path / "f2", tmp_path / "i2"
     for d in (t2, f2, i2):
         d.mkdir()
     arch2 = _write_tar_gz(tmp_path / "empty_triton_dir.tar.gz", [("triton/", None), ("foo.cubin", b"CUBIN")])
-    assert _ext(arch2, t2, f2, i2).returncode == 0
-    assert (t2 / "foo.cubin").read_bytes() == b"CUBIN"
+    assert _ext(arch2, t2, f2, i2).returncode != 0
+    assert list(t2.iterdir()) == [] and list(f2.iterdir()) == [] and list(i2.iterdir()) == []
+
+    t2_ok, f2_ok, i2_ok = tmp_path / "t2_ok", tmp_path / "f2_ok", tmp_path / "i2_ok"
+    for d in (t2_ok, f2_ok, i2_ok):
+        d.mkdir()
+    arch2_ok = _write_tar_gz(tmp_path / "prefixed_ok.tar.gz", [("triton/", None), ("triton/foo.cubin", b"CUBIN")])
+    assert _ext(arch2_ok, t2_ok, f2_ok, i2_ok).returncode == 0
+    assert (t2_ok / "foo.cubin").read_bytes() == b"CUBIN"
+
+    # LF-06: Duplicate regular file inside archive rejected fail-closed.
+    t_dup, f_dup, i_dup = tmp_path / "t_dup", tmp_path / "f_dup", tmp_path / "i_dup"
+    for d in (t_dup, f_dup, i_dup):
+        d.mkdir()
+    dup_arch = _write_tar_gz(tmp_path / "dup_cache.tar.gz", [("triton/dup.bin", b"1"), ("triton/dup.bin", b"2")])
+    assert _ext(dup_arch, t_dup, f_dup, i_dup).returncode != 0
+    assert list(t_dup.iterdir()) == []
+
+    # LF-02: compute_key int_or_str does not coerce non-ASCII digit superscript to int.
+    k_res = _run_bash(
+        bash_bin,
+        f'source "{cache_sh}"; compute_key',
+        env=_bash_env(
+            SM_ARCH="sm80",
+            MODEL_ID="m",
+            MODEL_REV="abcdef12",
+            VLLM_VERSION="0.36.0",
+            TORCH_VERSION="2.14.0+cu130",
+            CUDA_VERSION="13.0",
+            PYTHON_VERSION="3.13.18",
+            MAX_MODEL_LEN="²",
+        ),
+    )
+    assert k_res.returncode == 0
+    assert k_res.stdout.strip() == compute_compile_cache_key(
+        sm_arch="sm80",
+        model_id="m",
+        model_rev="abcdef12",
+        vllm_version="0.36.0",
+        torch_version="2.14.0+cu130",
+        cuda_version="13.0",
+        python_version="3.13.18",
+        max_model_len="²",
+    )
 
     # pack skips top-level .cw_tmp_* staging dirs but keeps nested ones.
     pt, pf, pi = tmp_path / "pt", tmp_path / "pf", tmp_path / "pi"

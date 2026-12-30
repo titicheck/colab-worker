@@ -17,7 +17,6 @@ import os
 import re
 import socket
 import sys
-import threading
 import time
 import zlib
 from collections import deque
@@ -214,14 +213,6 @@ class _GzipStreamInflater:
         except (OSError, EOFError, zlib.error) as exc:
             raise _BadGzip(f"invalid gzip body: {exc}") from exc
 
-    def feed(self, data: bytes) -> None:
-        if not data:
-            return
-        self._saw_any_input = True
-        pending = data
-        while pending:
-            pending = self._feed_step(pending)
-
     async def afeed(self, data: bytes) -> None:
         if not data:
             return
@@ -338,136 +329,92 @@ def build_remote_auth_proxy_app(
     owner: dict[str, Any] = {
         "loop": None,
         "client": None,
-        "sem": None,
-        "waiters": 0,
-        "active_requests": 0,
+        "gate": None,
     }
-    owner_lock = threading.Lock()
-    _pending_closes: set[asyncio.Task[Any]] = set()
 
-    def _schedule_close_on_loop(
-        target_loop: asyncio.AbstractEventLoop,
-        client: httpx.AsyncClient,
-    ) -> None:
-        def _spawn() -> None:
-            t = target_loop.create_task(client.aclose())
-            _pending_closes.add(t)
-            t.add_done_callback(_pending_closes.discard)
-
-        try:
-            target_loop.call_soon_threadsafe(_spawn)
-        except RuntimeError:
-            pass
-
-    async def _acquire_owner_loop() -> asyncio.AbstractEventLoop:
+    async def _ensure_owner_loop() -> None:
         cur_loop = asyncio.get_running_loop()
-        prev_client: httpx.AsyncClient | None = None
-        with owner_lock:
-            prev_loop: asyncio.AbstractEventLoop | None = owner["loop"]
-            if prev_loop is not None and prev_loop is not cur_loop:
-                if (
-                    prev_loop.is_running()
-                    and not prev_loop.is_closed()
-                    and not (owner["client"] is None and owner["active_requests"] == 0)
-                ):
-                    raise RuntimeError(
-                        "Remote auth proxy app is already bound to another running event loop"
-                    )
-                prev_client = owner["client"]
-                owner["client"] = None
-                owner["loop"] = cur_loop
-                owner["sem"] = None
-                owner["waiters"] = 0
-                owner["active_requests"] = 0
-            elif prev_loop is None:
-                owner["loop"] = cur_loop
-            owner["active_requests"] += 1
-        if prev_client is not None:
-            try:
-                await prev_client.aclose()
-            except RuntimeError:
-                pass
-        return cur_loop
-
-    def _release_owner_loop(cur_loop: asyncio.AbstractEventLoop) -> None:
-        with owner_lock:
-            if owner["loop"] is cur_loop and owner["active_requests"] > 0:
-                owner["active_requests"] -= 1
+        prev_loop: asyncio.AbstractEventLoop | None = owner["loop"]
+        if prev_loop is cur_loop:
+            return
+        if prev_loop is not None:
+            if prev_loop.is_running() and not prev_loop.is_closed():
+                raise RuntimeError(
+                    "Remote auth proxy app is already bound to another running event loop"
+                )
+            prev_client: httpx.AsyncClient | None = owner["client"]
+            owner["client"] = None
+            owner["gate"] = None
+            owner["loop"] = cur_loop
+            if prev_client is not None:
+                try:
+                    await prev_client.aclose()
+                except RuntimeError:
+                    pass
+            return
+        owner["loop"] = cur_loop
 
     def _get_decompress_gate() -> tuple[asyncio.Semaphore, dict[str, Any]]:
         cur_loop = asyncio.get_running_loop()
-        with owner_lock:
-            if owner["loop"] is not None and owner["loop"] is not cur_loop:
-                raise RuntimeError(
-                    "Remote auth proxy app is already bound to another running event loop"
-                )
-            if owner["loop"] is None:
-                owner["loop"] = cur_loop
-            sem: asyncio.Semaphore | None = owner["sem"]
-            if sem is None:
-                sem = asyncio.Semaphore(DEFAULT_MAX_CONCURRENT_DECOMPRESS)
-                owner["sem"] = sem
-            return sem, owner
+        if owner["loop"] is not None and owner["loop"] is not cur_loop:
+            raise RuntimeError(
+                "Remote auth proxy app is already bound to another running event loop"
+            )
+        if owner["loop"] is None:
+            owner["loop"] = cur_loop
+        gate: dict[str, Any] | None = owner["gate"]
+        if gate is None:
+            gate = {"sem": asyncio.Semaphore(DEFAULT_MAX_CONCURRENT_DECOMPRESS), "waiters": 0}
+            owner["gate"] = gate
+        return gate["sem"], gate
 
     def _get_client() -> httpx.AsyncClient:
         cur_loop = asyncio.get_running_loop()
-        with owner_lock:
-            owner_loop: asyncio.AbstractEventLoop | None = owner["loop"]
-            if owner_loop is not None and owner_loop is not cur_loop:
-                raise RuntimeError(
-                    "Remote auth proxy app is already bound to another running event loop"
-                )
-            if owner_loop is None:
-                owner["loop"] = cur_loop
-            client: httpx.AsyncClient | None = owner["client"]
-            if client is None:
-                timeout = httpx.Timeout(
-                    connect=connect_timeout_s,
-                    read=read_timeout_s,
-                    write=connect_timeout_s,
-                    pool=connect_timeout_s,
-                )
-                client = httpx.AsyncClient(
-                    timeout=timeout,
-                    transport=upstream_transport,
-                    trust_env=False,
-                )
-                owner["client"] = client
-            return client
+        owner_loop: asyncio.AbstractEventLoop | None = owner["loop"]
+        if owner_loop is not None and owner_loop is not cur_loop:
+            raise RuntimeError(
+                "Remote auth proxy app is already bound to another running event loop"
+            )
+        if owner_loop is None:
+            owner["loop"] = cur_loop
+        client: httpx.AsyncClient | None = owner["client"]
+        if client is None:
+            timeout = httpx.Timeout(
+                connect=connect_timeout_s,
+                read=read_timeout_s,
+                write=connect_timeout_s,
+                pool=connect_timeout_s,
+            )
+            client = httpx.AsyncClient(
+                timeout=timeout,
+                transport=upstream_transport,
+                trust_env=False,
+            )
+            owner["client"] = client
+        return client
 
     async def _close_client() -> None:
         cur_loop = asyncio.get_running_loop()
-        with owner_lock:
-            client: httpx.AsyncClient | None = owner["client"]
-            prev_loop: asyncio.AbstractEventLoop | None = owner["loop"]
-            if prev_loop is not None and prev_loop is not cur_loop:
-                if prev_loop.is_running() and not prev_loop.is_closed():
-                    if client is not None:
-                        owner["client"] = None
-                        owner["loop"] = None
-                        owner["sem"] = None
-                        owner["waiters"] = 0
-                        owner["active_requests"] = 0
-                        _schedule_close_on_loop(prev_loop, client)
-                    elif owner["active_requests"] == 0:
-                        owner["loop"] = None
-                        owner["sem"] = None
-                        owner["waiters"] = 0
-                    return
-            owner["client"] = None
-            owner["loop"] = None
-            owner["sem"] = None
-            owner["waiters"] = 0
-            owner["active_requests"] = 0
-        if client is not None:
-            if prev_loop is not None and prev_loop.is_closed():
-                return
+        prev_loop: asyncio.AbstractEventLoop | None = owner["loop"]
+        if (
+            prev_loop is not None
+            and prev_loop is not cur_loop
+            and prev_loop.is_running()
+            and not prev_loop.is_closed()
+        ):
+            raise RuntimeError(
+                "Remote auth proxy app is already bound to another running event loop"
+            )
+        client: httpx.AsyncClient | None = owner["client"]
+        owner["client"] = None
+        owner["loop"] = None
+        owner["gate"] = None
+        if client is not None and not (prev_loop is not None and prev_loop.is_closed()):
             try:
                 await client.aclose()
             except RuntimeError:
-                if prev_loop is not cur_loop:
-                    return
-                raise
+                if prev_loop is cur_loop:
+                    raise
 
     async def app(scope: dict[str, Any], receive: ASGIReceive, send: ASGISend) -> None:
         scope_type = scope.get("type")
@@ -475,11 +422,8 @@ def build_remote_auth_proxy_app(
             while True:
                 msg = await receive()
                 if msg["type"] == "lifespan.startup":
-                    cur_loop = await _acquire_owner_loop()
-                    try:
-                        _get_client()
-                    finally:
-                        _release_owner_loop(cur_loop)
+                    await _ensure_owner_loop()
+                    _get_client()
                     await send({"type": "lifespan.startup.complete"})
                 elif msg["type"] == "lifespan.shutdown":
                     await _close_client()
@@ -488,11 +432,7 @@ def build_remote_auth_proxy_app(
         if scope_type != "http":
             return
 
-        cur_loop = await _acquire_owner_loop()
-        try:
-            await _handle_http(scope, receive, send)
-        finally:
-            _release_owner_loop(cur_loop)
+        await _handle_http(scope, receive, send)
 
     async def _handle_http(scope: dict[str, Any], receive: ASGIReceive, send: ASGISend) -> None:
 
@@ -521,6 +461,8 @@ def build_remote_auth_proxy_app(
                 extra_headers=[(b"www-authenticate", b"Bearer")],
             )
             return
+
+        await _ensure_owner_loop()
 
         cl_values = _get_all_headers(raw_headers, b"content-length")
         if cl_values:
@@ -843,7 +785,14 @@ def build_remote_auth_proxy_app(
                     await send({"type": "http.response.body", "body": b"", "more_body": False})
             else:
                 if 100 <= status < 200 or status == 204:
-                    out_body = b""
+                    await send(
+                        {
+                            "type": "http.response.start",
+                            "status": status,
+                            "headers": resp_headers,
+                        }
+                    )
+                    await send({"type": "http.response.body", "body": b"", "more_body": False})
                 elif method == "HEAD" or status == 304:
                     upstream_encs = [
                         part.strip().lower()
@@ -854,27 +803,63 @@ def build_remote_auth_proxy_app(
                     if not any(tok != "identity" for tok in upstream_encs):
                         for cl_val in _get_all_headers(raw_resp_headers, b"content-length"):
                             resp_headers.append((b"content-length", cl_val))
-                    out_body = b""
+                    await send(
+                        {
+                            "type": "http.response.start",
+                            "status": status,
+                            "headers": resp_headers,
+                        }
+                    )
+                    await send({"type": "http.response.body", "body": b"", "more_body": False})
                 else:
+                    body_iter = resp.aiter_bytes().__aiter__()
+                    first_chunk: bytes | None = None
                     try:
-                        out_body = await resp.aread()
+                        while True:
+                            chunk = await body_iter.__anext__()
+                            if chunk:
+                                first_chunk = chunk
+                                break
+                    except StopAsyncIteration:
+                        first_chunk = None
                     except httpx.HTTPError as exc:
                         await _send_json(send, 502, {"error": f"upstream error: {exc}"})
                         return
-                    resp_headers.append((b"content-length", str(len(out_body)).encode("ascii")))
-                await send(
-                    {
-                        "type": "http.response.start",
-                        "status": status,
-                        "headers": resp_headers,
-                    }
-                )
-                await send({"type": "http.response.body", "body": out_body, "more_body": False})
+                    await send(
+                        {
+                            "type": "http.response.start",
+                            "status": status,
+                            "headers": resp_headers,
+                        }
+                    )
+                    if first_chunk is None:
+                        await send(
+                            {"type": "http.response.body", "body": b"", "more_body": False}
+                        )
+                    else:
+                        await send(
+                            {
+                                "type": "http.response.body",
+                                "body": first_chunk,
+                                "more_body": True,
+                            }
+                        )
+                        async for chunk in body_iter:
+                            if chunk:
+                                await send(
+                                    {
+                                        "type": "http.response.body",
+                                        "body": chunk,
+                                        "more_body": True,
+                                    }
+                                )
+                        await send(
+                            {"type": "http.response.body", "body": b"", "more_body": False}
+                        )
         finally:
             await stream_ctx.__aexit__(None, None, None)
 
     setattr(app, "_cw_close", _close_client)
-    setattr(app, "_cw_pending_closes", _pending_closes)
     return app
 
 

@@ -9,13 +9,12 @@ import os
 import shutil
 import subprocess
 import tarfile
-import threading
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import init_git_repo, run_async
+from conftest import _create_win_junction, _remove_win_junction, init_git_repo, run_async
 
 from colab_worker.ops import remote_jobs as rj_mod
 from colab_worker.ops.remote_jobs import (
@@ -35,24 +34,6 @@ def _make_tar(path: Path, entries: list[tuple[tarfile.TarInfo, bytes | None]]) -
                 ti.size = len(data)
                 tf.addfile(ti, io.BytesIO(data))
     return path
-
-
-def _create_win_junction(link: Path, target: Path) -> None:
-    proc = subprocess.run(
-        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"mklink /J failed: {proc.stdout} {proc.stderr}"
-
-
-def _remove_win_junction(link: Path) -> None:
-    if os.path.lexists(link):
-        try:
-            os.rmdir(link)
-        except OSError:
-            pass
 
 
 # ---------------------------------------------------------------------------
@@ -563,49 +544,115 @@ def test_remote_job_runner_single_flight_refresh_launch_order_and_liveness_probe
         run_async(runner_rb.launch_job(job_id="rb1", job_spec={"job_id": "rb1", "preset": "p"}, target_root=None, upload_snapshot=False))
     assert cancel_called == 1
 
-    # Cross-loop single-flight maybe_refresh_token & exception cleanup (S3:S3-D14).
+    # Single-loop cooperative single-flight maybe_refresh_token (F3-01 / F3-02).
     now_box = [1000.0]
     rf_calls = 0
-    release_refresh = threading.Event()
-    entered_refresh = threading.Event()
-    should_fail = [True]
+    mode_box = ["fail"]
 
-    async def _refresh_fn() -> None:
+    async def _test_single_flight() -> None:
         nonlocal rf_calls
-        rf_calls += 1
-        entered_refresh.set()
-        await asyncio.to_thread(release_refresh.wait, 5.0)
-        if should_fail[0]:
-            raise RuntimeError("refresh boom")
+        entered = asyncio.Event()
+        release = asyncio.Event()
 
-    runner_rf = RemoteJobRunner(
-        CallbackRemoteTransport(lambda _c: (0, "", ""), lambda _l, _r: None, lambda _r, _l: None),
-        token_refresh_interval_s=10.0,
-        refresh_token_fn=_refresh_fn,
-        clock_fn=lambda: now_box[0],
+        async def _refresh_fn() -> None:
+            nonlocal rf_calls
+            rf_calls += 1
+            entered.set()
+            await release.wait()
+            if mode_box[0] == "fail":
+                raise RuntimeError("refresh boom")
+
+        runner_rf = RemoteJobRunner(
+            CallbackRemoteTransport(lambda _c: (0, "", ""), lambda _l, _r: None, lambda _r, _l: None),
+            token_refresh_interval_s=10.0,
+            refresh_token_fn=_refresh_fn,
+            clock_fn=lambda: now_box[0],
+        )
+        now_box[0] = 2000.0
+
+        # (a) Leader RuntimeError propagates to BOTH leader and single-loop waiter.
+        t_leader = asyncio.create_task(runner_rf.maybe_refresh_token())
+        await entered.wait()
+        t_waiter = asyncio.create_task(runner_rf.maybe_refresh_token())
+        await asyncio.sleep(0)
+        release.set()
+        res_pair = await asyncio.gather(t_leader, t_waiter, return_exceptions=True)
+        assert isinstance(res_pair[0], RuntimeError) and "refresh boom" in str(res_pair[0])
+        assert isinstance(res_pair[1], RuntimeError) and "refresh boom" in str(res_pair[1])
+        assert rf_calls == 1
+        assert runner_rf._refresh_inflight is None
+
+        # (a2) Zero-waiter failure clears inflight without unretrieved future exception.
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        t_solo = asyncio.create_task(runner_rf.maybe_refresh_token())
+        await entered.wait()
+        release.set()
+        with pytest.raises(RuntimeError, match="refresh boom"):
+            await t_solo
+        assert rf_calls == 2
+        assert runner_rf._refresh_inflight is None
+
+        # (b) Leader cancellation cancels waiter cleanly and clears inflight.
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        mode_box[0] = "ok"
+        t_leader2 = asyncio.create_task(runner_rf.maybe_refresh_token())
+        await entered.wait()
+        t_waiter2 = asyncio.create_task(runner_rf.maybe_refresh_token())
+        await asyncio.sleep(0)
+        t_leader2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_leader2
+        with pytest.raises(asyncio.CancelledError):
+            await t_waiter2
+        assert runner_rf._refresh_inflight is None
+
+        # (c) Waiter cancellation via asyncio.shield does NOT abort leader.
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        t_leader3 = asyncio.create_task(runner_rf.maybe_refresh_token())
+        await entered.wait()
+        t_waiter3 = asyncio.create_task(runner_rf.maybe_refresh_token())
+        await asyncio.sleep(0)
+        t_waiter3.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_waiter3
+        assert not t_leader3.done()
+        release.set()
+        assert await t_leader3 is True
+        assert runner_rf._refresh_inflight is None
+
+    run_async(_test_single_flight())
+
+
+def test_snapshot_clean_git_env_and_remote_dir_exists_tristate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "snap_repo"
+    init_git_repo(repo, initial_file="ok.txt", content="hello\n")
+    poison_idx = tmp_path / "bad.idx"
+    poison_idx.write_bytes(b"corrupt")
+    with monkeypatch.context() as mp:
+        mp.setenv("GIT_DIR", str(tmp_path / "nonexistent_git_dir"))
+        mp.setenv("GIT_INDEX_FILE", str(poison_idx))
+        info = pack_workspace_snapshot(repo, tmp_path / "snap.tar.gz")
+    assert info["file_count"] == 1
+
+    # LF-09: remote_dir_exists distinguishes MISSING (False) vs corrupt .git UNKNOWN (RuntimeError).
+    responses: list[tuple[int, str, str]] = [(0, "MISSING\n", ""), (0, "UNKNOWN\n", ""), (0, "PRESENT\n", "")]
+    seen_cmds: list[str] = []
+
+    def _exec(cmd: str) -> tuple[int, str, str]:
+        seen_cmds.append(cmd)
+        return responses.pop(0)
+
+    runner = RemoteJobRunner(
+        CallbackRemoteTransport(_exec, lambda _l, _r: None, lambda _r, _l: None),
+        remote_run_root="/tmp/cw",
     )
-    now_box[0] = 2000.0
-    results: dict[str, Any] = {}
-
-    def _run_leader() -> None:
-        try:
-            results["leader"] = asyncio.run(runner_rf.maybe_refresh_token())
-        except Exception as exc:
-            results["leader"] = exc
-
-    tl = threading.Thread(target=_run_leader)
-    tl.start()
-    assert entered_refresh.wait(timeout=5.0)
-    tw = threading.Thread(target=lambda: results.__setitem__("waiter", asyncio.run(runner_rf.maybe_refresh_token())))
-    tw.start()
-    time.sleep(0.05)
-    release_refresh.set()
-    tl.join(timeout=5.0)
-    tw.join(timeout=5.0)
-    assert isinstance(results["leader"], RuntimeError)
-    assert results["waiter"] is False
-    assert rf_calls == 1
-
-    should_fail[0] = False
-    assert run_async(runner_rf.maybe_refresh_token()) is True
-    assert rf_calls == 2
+    assert run_async(runner.remote_dir_exists("job_a")) is False
+    assert "test ! -e" in seen_cmds[0]
+    with pytest.raises(RuntimeError, match="Unable to determine"):
+        run_async(runner.remote_dir_exists("job_a"))
+    assert run_async(runner.remote_dir_exists("job_a")) is True

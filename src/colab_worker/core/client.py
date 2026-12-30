@@ -291,7 +291,6 @@ class ModelInfo:
 
     model_id: str
     max_model_len: int | None = None
-    raw: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -305,9 +304,7 @@ class ChatResponse:
     prompt_tokens: int
     completion_tokens: int
     reasoning_tokens: int
-    budget_requested: int | None
     budget_effective: int | None
-    budget_clamped: bool
     budget_saturated: bool
     latency_s: float
 
@@ -386,28 +383,32 @@ def _extract_reasoning_tokens(usage: dict[str, Any]) -> int:
     return 0
 
 
-def _merge_tool_call_delta(acc: dict[int, dict[str, Any]], deltas: Sequence[dict[str, Any]]) -> None:
+def _merge_tool_call_delta(
+    acc: dict[int, dict[str, Any]],
+    deltas: Sequence[dict[str, Any]],
+    slot_map: dict[int, int] | None = None,
+) -> None:
+    if slot_map is None:
+        slot_map = {}
     for item in deltas:
         if not isinstance(item, dict):
             continue
-        raw_idx = item.get("index")
-        idx = _as_nonbool_int(raw_idx, default=0)
+        raw_idx = _as_nonbool_int(item.get("index"), default=0)
+        slot = slot_map.get(raw_idx, raw_idx)
         raw_id = item.get("id")
         delta_id = raw_id if isinstance(raw_id, str) and raw_id else ""
-        existing = acc.get(idx)
+        existing = acc.get(slot)
         if existing is not None and delta_id:
             existing_id = existing.get("id") or ""
             if existing_id and existing_id != delta_id:
                 matched_slot = next(
-                    (slot for slot, entry in acc.items() if entry.get("id") == delta_id),
+                    (s for s, entry in acc.items() if entry.get("id") == delta_id),
                     None,
                 )
-                if matched_slot is not None:
-                    idx = matched_slot
-                else:
-                    idx = max(acc) + 1
+                slot = matched_slot if matched_slot is not None else (max(acc) + 1)
+        slot_map[raw_idx] = slot
         entry = acc.setdefault(
-            idx,
+            slot,
             {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
         )
         if delta_id:
@@ -429,9 +430,7 @@ def _build_chat_response(
     tool_calls: list[dict[str, Any]],
     finish_reason: str | None,
     usage: dict[str, Any],
-    budget_requested: int | None,
     budget_effective: int | None,
-    budget_clamped: bool,
     latency_s: float,
 ) -> ChatResponse:
     prompt_tokens = max(0, _as_nonbool_int(usage.get("prompt_tokens"), 0))
@@ -450,9 +449,7 @@ def _build_chat_response(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         reasoning_tokens=reasoning_tokens,
-        budget_requested=budget_requested,
         budget_effective=budget_effective,
-        budget_clamped=budget_clamped,
         budget_saturated=budget_saturated,
         latency_s=latency_s,
     )
@@ -585,7 +582,6 @@ class InferenceClient:
             self._model_info_cache[cand_id] = ModelInfo(
                 model_id=cand_id,
                 max_model_len=max_model_len,
-                raw=dict(candidate),
             )
             if first_valid_id is None:
                 first_valid_id = cand_id
@@ -597,7 +593,7 @@ class InferenceClient:
             cached = self._model_info_cache.get(preferred_model)
             if cached is not None:
                 return cached
-            return ModelInfo(model_id=preferred_model, max_model_len=None, raw={})
+            return ModelInfo(model_id=preferred_model, max_model_len=None)
 
         if first_valid_id is None:
             raise RuntimeError("No valid model entries returned by /v1/models")
@@ -693,7 +689,7 @@ class InferenceClient:
             except Exception:
                 pass
 
-        effective_max_tokens, effective_budget, budget_clamped = clamp_budgets(
+        effective_max_tokens, effective_budget, _ = clamp_budgets(
             spec.max_tokens,
             spec.thinking_token_budget,
             effective_max_len,
@@ -742,9 +738,7 @@ class InferenceClient:
                     tool_calls=parsed["tool_calls"],
                     finish_reason=parsed["finish_reason"],
                     usage=parsed["usage"],
-                    budget_requested=spec.thinking_token_budget,
                     budget_effective=effective_budget,
-                    budget_clamped=budget_clamped,
                     latency_s=time.monotonic() - started,
                 )
             except ClientHTTPStatusError as exc:
@@ -887,7 +881,9 @@ class InferenceClient:
                 raw_body = await self._read_response_body_bounded(
                     resp,
                     started_at=started_at,
-                    max_bytes=None,
+                    max_bytes=_MAX_JSON_RESPONSE_BYTES,
+                    raise_on_overflow=True,
+                    context="/chat/completions",
                 )
                 return self._parse_non_stream(
                     self._decode_json_dict(raw_body, context="/chat/completions")
@@ -913,42 +909,43 @@ class InferenceClient:
         *,
         first_token_started_at: float | None = None,
     ) -> dict[str, Any]:
+        cap = _MAX_JSON_RESPONSE_BYTES
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         tool_acc: dict[int, dict[str, Any]] = {}
+        tool_slot_map: dict[int, int] = {}
         finish_reason: str | None = None
         usage: dict[str, Any] = {}
         saw_done = False
+        line_buf = bytearray()
+        total_delta_bytes = 0
 
-        line_iter = resp.aiter_lines().__aiter__()
+        byte_iter = resp.aiter_bytes().__aiter__()
         saw_first = False
         last_data_at = (
             first_token_started_at if first_token_started_at is not None else time.monotonic()
         )
 
-        while True:
-            stage = "stream_idle" if saw_first else "first_token"
-            limit = self.config.stream_idle_timeout_s if saw_first else self.config.first_token_timeout_s
-            remaining = limit - (time.monotonic() - last_data_at)
-            if remaining <= 0:
-                raise ClientTimeoutError(stage, limit)
-            try:
-                async with asyncio.timeout(remaining):
-                    line = await line_iter.__anext__()
-            except StopAsyncIteration:
-                break
-            except (TimeoutError, httpx.TimeoutException) as exc:
-                raise ClientTimeoutError(stage, limit) from exc
+        def _add_delta_bytes(text: str) -> None:
+            nonlocal total_delta_bytes
+            total_delta_bytes += len(text.encode("utf-8"))
+            if total_delta_bytes > cap:
+                raise RuntimeError(f"Response body from SSE stream exceeded {cap} bytes.")
 
+        def _process_sse_line(raw_line: bytes) -> None:
+            nonlocal finish_reason, last_data_at, saw_done, saw_first, usage
+            if raw_line.endswith(b"\r"):
+                raw_line = raw_line[:-1]
+            line = raw_line.decode("utf-8", errors="replace")
             if not line.startswith("data:"):
-                continue
+                return
 
             last_data_at = time.monotonic()
             saw_first = True
             data_str = line[5:].strip()
             if data_str == "[DONE]":
                 saw_done = True
-                break
+                return
 
             chunk = self._decode_json_dict(data_str, context="SSE stream chunk")
             if chunk.get("error") is not None:
@@ -959,24 +956,80 @@ class InferenceClient:
 
             choices = chunk.get("choices")
             if not isinstance(choices, list) or not choices:
-                continue
+                return
             choice = choices[0]
             if not isinstance(choice, dict):
-                continue
+                return
             raw_fr = choice.get("finish_reason")
             if isinstance(raw_fr, str) and raw_fr.strip():
                 finish_reason = raw_fr.strip()
             delta = choice.get("delta")
             if not isinstance(delta, dict):
-                continue
+                return
 
-            if isinstance(delta.get("content"), str) and delta["content"]:
-                content_parts.append(delta["content"])
+            delta_content = delta.get("content")
+            if isinstance(delta_content, str) and delta_content:
+                _add_delta_bytes(delta_content)
+                content_parts.append(delta_content)
             delta_reasoning = _extract_reasoning(delta)
             if delta_reasoning:
+                _add_delta_bytes(delta_reasoning)
                 reasoning_parts.append(delta_reasoning)
-            if isinstance(delta.get("tool_calls"), list):
-                _merge_tool_call_delta(tool_acc, delta["tool_calls"])
+            delta_tool_calls = delta.get("tool_calls")
+            if isinstance(delta_tool_calls, list):
+                for item in delta_tool_calls:
+                    if not isinstance(item, dict):
+                        continue
+                    fn = item.get("function")
+                    if isinstance(fn, dict):
+                        fn_name = fn.get("name")
+                        if isinstance(fn_name, str) and fn_name:
+                            _add_delta_bytes(fn_name)
+                        fn_args = fn.get("arguments")
+                        if isinstance(fn_args, str) and fn_args:
+                            _add_delta_bytes(fn_args)
+                _merge_tool_call_delta(tool_acc, delta_tool_calls, tool_slot_map)
+
+        while not saw_done:
+            stage = "stream_idle" if saw_first else "first_token"
+            limit = self.config.stream_idle_timeout_s if saw_first else self.config.first_token_timeout_s
+            remaining = limit - (time.monotonic() - last_data_at)
+            if remaining <= 0:
+                raise ClientTimeoutError(stage, limit)
+            try:
+                async with asyncio.timeout(remaining):
+                    raw_chunk = await byte_iter.__anext__()
+            except StopAsyncIteration:
+                if line_buf:
+                    _process_sse_line(bytes(line_buf))
+                    line_buf.clear()
+                break
+            except (TimeoutError, httpx.TimeoutException) as exc:
+                raise ClientTimeoutError(stage, limit) from exc
+
+            if not raw_chunk:
+                continue
+            pos = 0
+            chunk_len = len(raw_chunk)
+            while pos < chunk_len:
+                nl = raw_chunk.find(b"\n", pos)
+                seg_end = chunk_len if nl == -1 else nl
+                seg_len = seg_end - pos
+                if len(line_buf) + seg_len > cap:
+                    raise RuntimeError(f"Response body from SSE stream exceeded {cap} bytes.")
+                if nl == -1:
+                    line_buf.extend(raw_chunk[pos:seg_end])
+                    break
+                if line_buf:
+                    line_buf.extend(raw_chunk[pos:seg_end])
+                    raw_line = bytes(line_buf)
+                    line_buf.clear()
+                else:
+                    raw_line = raw_chunk[pos:seg_end]
+                _process_sse_line(raw_line)
+                if saw_done:
+                    break
+                pos = nl + 1
 
         if not saw_done and finish_reason is None:
             raise RuntimeError("SSE stream truncated: EOF reached without [DONE] or finish_reason.")

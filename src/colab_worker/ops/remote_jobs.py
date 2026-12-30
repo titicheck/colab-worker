@@ -7,7 +7,6 @@ Strictly Layer 1 (pure stdlib; zero imports from ``core/``, ``mechanisms/``,
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import inspect
 import json
 import os
@@ -18,7 +17,6 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
-import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -26,6 +24,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from colab_worker.ops.remote_entry import (
+    _build_clean_git_env,
     _is_link_or_reparse,
     _is_within_root,
     extract_archive_safely,
@@ -133,6 +132,7 @@ def pack_workspace_snapshot(
         top_proc = subprocess.run(
             [git_bin, "rev-parse", "--show-toplevel"],
             cwd=root_real,
+            env=_build_clean_git_env(),
             capture_output=True,
             check=False,
         )
@@ -144,6 +144,7 @@ def pack_workspace_snapshot(
         proc = subprocess.run(
             [git_bin, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
             cwd=root_real,
+            env=_build_clean_git_env(),
             capture_output=True,
             check=False,
         )
@@ -288,8 +289,7 @@ class RemoteJobRunner:
         self.max_snapshot_bytes = max_snapshot_bytes
         self._clock_fn = clock_fn or time.monotonic
         self._last_refresh_at: float = self._clock_fn()
-        self._refresh_lock = threading.Lock()
-        self._refresh_inflight: concurrent.futures.Future[bool] | None = None
+        self._refresh_inflight: asyncio.Future[bool] | None = None
 
     def remote_job_dir(self, job_id: str) -> str:
         return posixpath.join(self.remote_run_root, validate_job_id(job_id))
@@ -297,38 +297,31 @@ class RemoteJobRunner:
     async def maybe_refresh_token(self) -> bool:
         if self._refresh_token_fn is None:
             return False
-        existing: concurrent.futures.Future[bool] | None = None
-        fut: concurrent.futures.Future[bool] | None = None
-        with self._refresh_lock:
-            now = self._clock_fn()
-            if (now - self._last_refresh_at) < self.token_refresh_interval_s:
-                return False
-            if self._refresh_inflight is not None:
-                existing = self._refresh_inflight
-            else:
-                fut = concurrent.futures.Future()
-                fut.set_running_or_notify_cancel()
-                self._refresh_inflight = fut
-        if existing is not None:
-            await asyncio.wrap_future(existing)
+        if (self._clock_fn() - self._last_refresh_at) < self.token_refresh_interval_s:
             return False
-        assert fut is not None
-        ok = False
+        if self._refresh_inflight is not None:
+            await asyncio.shield(self._refresh_inflight)
+            return False
+        fut: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        self._refresh_inflight = fut
         try:
             await _maybe_await(self._refresh_token_fn())
-            with self._refresh_lock:
-                self._last_refresh_at = self._clock_fn()
-                if self._refresh_inflight is fut:
-                    self._refresh_inflight = None
-            ok = True
-            fut.set_result(True)
-            return True
-        finally:
+            self._last_refresh_at = self._clock_fn()
+            if self._refresh_inflight is fut:
+                self._refresh_inflight = None
             if not fut.done():
-                with self._refresh_lock:
-                    if self._refresh_inflight is fut:
-                        self._refresh_inflight = None
-                fut.set_result(ok)
+                fut.set_result(True)
+            return True
+        except BaseException as exc:
+            if self._refresh_inflight is fut:
+                self._refresh_inflight = None
+            if not fut.done():
+                if isinstance(exc, asyncio.CancelledError):
+                    fut.cancel()
+                else:
+                    fut.set_exception(exc)
+                    fut.exception()
+            raise
 
     async def _remote_path_state(
         self, remote_path: str, test_flag: str = "-e"
@@ -352,8 +345,9 @@ class RemoteJobRunner:
             await self.maybe_refresh_token()
             rc, out, _ = await _maybe_await(
                 self.transport.exec_remote(
-                    f"if git --git-dir={q_git} rev-parse --verify --quiet HEAD >/dev/null 2>&1; "
-                    "then echo PRESENT; else echo MISSING; fi"
+                    f"if test ! -e {q_git}; then echo MISSING; "
+                    f"elif git --git-dir={q_git} rev-parse --verify --quiet HEAD >/dev/null 2>&1; "
+                    "then echo PRESENT; else echo UNKNOWN; fi"
                 )
             )
         except Exception as exc:

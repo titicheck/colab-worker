@@ -75,16 +75,22 @@ async def mechanism_context(
     shared_tracker = parent_tracker.child() if parent_tracker is not None else ProcessTracker()
     effective_hooks = replace(base_hooks, process_tracker=shared_tracker)
     token = _ACTIVE_PROCESS_TRACKER.set(shared_tracker)
+    exc_active = False
     try:
         yield active_controller, active_writer, effective_hooks, shared_tracker
     except BaseException:
+        exc_active = True
         shared_tracker.kill_all()
         raise
     finally:
         _ACTIVE_PROCESS_TRACKER.reset(token)
         shared_tracker.detach()
         if owns_writer and active_writer is not None:
-            active_writer.close()
+            try:
+                active_writer.close()
+            except OSError:
+                if not exc_active:
+                    raise
 
 
 async def run_concurrent_fail_fast(

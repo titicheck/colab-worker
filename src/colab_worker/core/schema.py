@@ -70,10 +70,21 @@ def _reject_non_finite_constant(token: str) -> Any:
     raise json.JSONDecodeError(f"Non-finite JSON constant: {token}", "", 0)
 
 
+def _reject_non_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise json.JSONDecodeError(f"Non-finite JSON float: {token}", "", 0)
+    return val
+
+
 def parse_json_strict(raw: str | bytes) -> Any:
     """Parse JSON strictly per RFC 8259, rejecting NaN/Infinity/-Infinity."""
     try:
-        return json.loads(raw, parse_constant=_reject_non_finite_constant)
+        return json.loads(
+            raw,
+            parse_float=_reject_non_finite_float,
+            parse_constant=_reject_non_finite_constant,
+        )
     except json.JSONDecodeError:
         raise
     except ValueError as exc:

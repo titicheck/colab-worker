@@ -14,6 +14,7 @@ from colab_worker.core.context import (
     _HANDOFF_MARKER,
     ContextPolicy,
     TokenEstimator,
+    _apply_compaction_pass,
     _cap_summary_entries,
     _compute_last_read_pos,
     _extract_read_file_key,
@@ -21,6 +22,7 @@ from colab_worker.core.context import (
     _index_tool_calls,
     _is_read_file_error_msg,
     _json_wire_len,
+    _trim_tail_tool_outputs,
     build_compaction_summary_messages,
     compact_messages_async,
     compute_watermarks,
@@ -479,8 +481,8 @@ def test_trajectory_writer_and_pareto_summary(tmp_path: Path) -> None:
     w1 = WorkerSummary(
         operator="alpha",
         turns=[
-            TurnMetrics(operator="alpha", reasoning_tokens=100, arg_norm_count=2, tool_errors=["err1", "err1", "err2"]),
-            TurnMetrics(operator="alpha", reasoning_tokens=200, budget_saturated=True, context_edited=True, schema_retry=True),
+            TurnMetrics(reasoning_tokens=100, arg_norm_count=2, tool_errors=["err1", "err1", "err2"]),
+            TurnMetrics(reasoning_tokens=200, budget_saturated=True, context_edited=True, schema_retry=True),
         ],
     )
     w2 = {"operator": "beta", "turns": [{"reasoning_tokens": 500, "tool_errors": ["e3", "e4", "e5", "e6", "e7", "e8"]}]}
@@ -495,8 +497,8 @@ def test_trajectory_writer_and_pareto_summary(tmp_path: Path) -> None:
 def test_trajectory_bounds_default_str_record_error_and_enospc_close(tmp_path: Path) -> None:
     agg = summarize_workers(
         [
-            {"operator": "op_a", "reasoning_tokens": [100, 200], "turns": [{"reasoning_tokens": 100}, {"reasoning_tokens": 200}]},
-            {"operator": "op_b", "reasoning_tokens": [], "turns": [{"reasoning_tokens": 50}, {"reasoning_tokens": 70}]},
+            {"operator": "op_a", "turns": [{"reasoning_tokens": 100}, {"reasoning_tokens": 200}]},
+            {"operator": "op_b", "turns": [{"reasoning_tokens": 50}, {"reasoning_tokens": 70}]},
         ]
     )
     assert agg["operators"]["op_a"]["reasoning_tokens"]["count"] == 2 and agg["operators"]["op_b"]["reasoning_tokens"]["count"] == 2
@@ -515,7 +517,7 @@ def test_trajectory_bounds_default_str_record_error_and_enospc_close(tmp_path: P
     # Compaction tokens tracked separately while turns/saturation stay pure.
     ws_cmp = WorkerSummary(
         operator="op1",
-        turns=[TurnMetrics(operator="op1", prompt_tokens=10, completion_tokens=5, reasoning_tokens=2, budget_saturated=True)],
+        turns=[TurnMetrics(prompt_tokens=10, completion_tokens=5, reasoning_tokens=2, budget_saturated=True)],
         budget_saturation_count=1,
         compaction_prompt_tokens=100,
         compaction_completion_tokens=40,
@@ -542,3 +544,72 @@ def test_trajectory_bounds_default_str_record_error_and_enospc_close(tmp_path: P
     with pytest.raises(OSError):
         writer_enospc.close()
     assert raw.closed is True and wrapper.closed is True
+
+
+def test_parse_json_strict_rejects_overflow_floats() -> None:
+    for raw in ("1e400", "-1e400", '{"x": 1e309}'):
+        with pytest.raises(json.JSONDecodeError, match="Non-finite JSON float"):
+            parse_json_strict(raw)
+    assert parse_json_strict("1.5e2") == 150.0
+
+
+def test_context_duplicate_tool_call_id_and_stage2_arg_stub_regression() -> None:
+    # Reused tool_call_id across two turns must map by 0-based position without leakage.
+    dup_msgs: list[dict[str, Any]] = [
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"dup.py"}'}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "1: first"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "grep", "arguments": '{"pattern":"x"}'}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "match"},
+    ]
+    tool_idx = _index_tool_calls(dup_msgs)
+    assert tool_idx == {1: ("read_file", ("dup.py", None, None)), 3: ("grep", None)}
+    assert _compute_last_read_pos(dup_msgs, tool_idx) == {("dup.py", None, None): 1}
+
+    # Verify summary entry numbering [2]/[4] lines up with 0-based tool_index positions 1/3.
+    summary_body = build_compaction_summary_messages(dup_msgs)[1]["content"]
+    assert "[2] TOOL (read_file, id=call_1)" in summary_body
+    assert "[4] TOOL (grep, id=call_1)" in summary_body
+
+    # Non-adjacent user message resets active call map so stale IDs cannot leak.
+    leaked_msgs = [
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"a.py"}'}}]},
+        {"role": "user", "content": "interrupt"},
+        {"role": "tool", "tool_call_id": "call_1", "content": "1: orphan"},
+    ]
+    assert _index_tool_calls(leaked_msgs) == {}
+
+    # Stage-2 deduplication + middle/tail oversized tool_calls[].function.arguments stub parity.
+    big_args = json.dumps({"payload": "X" * 200})
+    conv: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "goal"},
+        {"role": "assistant", "content": "m", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"dup.py"}'}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "1: old"},
+        {"role": "assistant", "content": "m2", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "edit_file", "arguments": big_args}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+        {"role": "assistant", "content": "t1", "tool_calls": [{"id": "call_2", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"dup.py"}'}}]},
+        {"role": "tool", "tool_call_id": "call_2", "content": "1: latest"},
+        {"role": "assistant", "content": "t2", "tool_calls": [{"id": "call_3", "type": "function", "function": {"name": "write_file", "arguments": big_args}}]},
+        {"role": "tool", "tool_call_id": "call_3", "content": "written"},
+    ]
+    orig_mid_args = conv[4]["tool_calls"][0]["function"]["arguments"]
+    orig_tail_args = conv[8]["tool_calls"][0]["function"]["arguments"]
+
+    c_idx = _index_tool_calls(conv)
+    last_read = _compute_last_read_pos(conv, c_idx)
+    assert last_read == {("dup.py", None, None): 7}
+    compacted, _, deduped, trimmed = _apply_compaction_pass(conv, 2, 20, 20, c_idx, last_read, trim_non_tool=True)
+    assert deduped == 1 and trimmed == 1
+    assert "[DEDUPLICATED read_file: dup.py" in compacted[3]["content"]
+    mid_stub_str = compacted[4]["tool_calls"][0]["function"]["arguments"]
+    assert mid_stub_str == json.dumps({"_truncated": True, "original_chars": len(big_args)}, separators=(",", ":"))
+    assert json.loads(mid_stub_str) == {"_truncated": True, "original_chars": len(big_args)}
+    assert conv[4]["tool_calls"][0]["function"]["arguments"] == orig_mid_args
+
+    tail_in = conv[8:]
+    trimmed_tail, tail_trimmed = _trim_tail_tool_outputs(tail_in, 20, 20)
+    assert tail_trimmed == 1
+    tail_stub_str = trimmed_tail[0]["tool_calls"][0]["function"]["arguments"]
+    assert tail_stub_str == mid_stub_str
+    assert json.loads(tail_stub_str) == {"_truncated": True, "original_chars": len(big_args)}
+    assert conv[8]["tool_calls"][0]["function"]["arguments"] == orig_tail_args

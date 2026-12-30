@@ -872,14 +872,17 @@ def test_lifecycle_teardown_cross_loop_remote_rollback_and_worktree_err(
 
     run_async(_test_messages_guards())
 
-    # Cross-loop cancel & closed-loop zombie reaping.
+    # Cross-loop wait/cancel fail fast strictly BEFORE kill_all; closed-loop zombie reaped.
     started_evt = threading.Event()
     handle_ready = threading.Event()
+    stop_evt = threading.Event()
     holder: dict[str, Any] = {}
+    kill_calls: list[str] = []
 
     async def _sleep_runner(_ctx: JobContext) -> MechanismOutcome:
         started_evt.set()
-        await asyncio.sleep(10.0)
+        while not stop_evt.is_set():
+            await asyncio.sleep(0.05)
         return MechanismOutcome(status="ok")
 
     rt_xl = JobRuntime(base_url="http://127.0.0.1:8190/v1", default_run_root_path=run_root)
@@ -891,21 +894,25 @@ def test_lifecycle_teardown_cross_loop_remote_rollback_and_worktree_err(
         try:
             h = loop.run_until_complete(rt_xl.start("m_xloop", payload={}, preset="t", target_root=ws))
             holder["handle"] = h
+            entry = jobs_mod._ACTIVE_LOCAL_JOBS[jobs_mod._job_key(h.run_dir)]
+            orig_kill = entry.tracker.kill_all
+            entry.tracker.kill_all = lambda: (kill_calls.append("kill"), orig_kill())[1]  # type: ignore[method-assign]
             handle_ready.set()
-            try:
-                loop.run_until_complete(jobs_mod._ACTIVE_LOCAL_JOBS[jobs_mod._job_key(h.run_dir)].task)
-            except asyncio.CancelledError:
-                pass
+            loop.run_until_complete(entry.task)
         finally:
             loop.close()
 
     th = threading.Thread(target=_owner_thread, daemon=True)
     th.start()
     assert started_evt.wait(timeout=5.0) and handle_ready.wait(timeout=5.0)
-    m_cancel = run_async(rt_xl.cancel(holder["handle"].job_id, run_root=run_root))
+    with pytest.raises(RuntimeError, match="another event loop"):
+        run_async(rt_xl.wait(holder["handle"].job_id, run_root=run_root))
+    with pytest.raises(RuntimeError, match="another event loop"):
+        run_async(rt_xl.cancel(holder["handle"].job_id, run_root=run_root))
+    assert kill_calls == []
+    stop_evt.set()
     th.join(timeout=5.0)
-    assert m_cancel["state"] == "cancelled"
-    assert rt_xl.result(holder["handle"].job_id, run_root=run_root)["status"] == "cancelled"
+    assert rt_xl.status(holder["handle"].job_id, run_root=run_root)["state"] == "ok"
 
     dead_loop = asyncio.new_event_loop()
     dead_loop.close()
@@ -1794,7 +1801,7 @@ def test_cancelled_local_job_summary_proxy_flush_and_controller_api_key(
         entered = asyncio.Event()
         partial_ws = WorkerSummary(
             operator="subagent",
-            turns=[TurnMetrics(operator="subagent", prompt_tokens=11, completion_tokens=7)],
+            turns=[TurnMetrics(prompt_tokens=11, completion_tokens=7)],
             compaction_prompt_tokens=13,
         )
 
@@ -1857,3 +1864,61 @@ def test_cancelled_local_job_summary_proxy_flush_and_controller_api_key(
         worker_policy=WorkerPolicy(client_config=ClientConfig(base_url=u4, api_key="tok-jr")),
     )
     assert jr._build_controller()._api_key == "tok-jr"
+
+
+def test_jobs_strict_json_tokens_serialization_and_blank_profile_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # M6: _read_valid_result rejects overflow float 1e400 via parse_json_strict.
+    res_file = tmp_path / "result.json"
+    res_file.write_text('{"attempt_id": "a1", "status": "ok", "value": 1e400}', encoding="utf-8")
+    rstate, data = jobs_mod._read_valid_result(res_file, "a1")
+    assert rstate == "corrupt" and data is None
+
+    # M6: _normalize_tokens rejects bool, str, float, negative int.
+    for bad in (True, "12", 1.5, object()):
+        with pytest.raises(TypeError):
+            jobs_mod._normalize_tokens({"prompt_tokens": bad})
+    with pytest.raises(ValueError):
+        jobs_mod._normalize_tokens({"completion_tokens": -1})
+    assert jobs_mod._normalize_tokens({"prompt_tokens": 5, "completion_tokens": 0}) == {
+        "prompt_tokens": 5,
+        "completion_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+
+    # M6: _commit_terminal_if_current catches TypeError (non-str key), ValueError (cyclic),
+    # and RecursionError cleanly without crashing.
+    rt = JobRuntime(base_url="http://127.0.0.1:8190/v1", default_run_root_path=tmp_path)
+    cyc: list[Any] = []
+    cyc.append(cyc)
+    deep: Any = "leaf"
+    for _ in range(1200):
+        deep = [deep]
+    for label, bad_val in (
+        ("type_error", {("bad", "key"): "v"}),
+        ("cyclic", cyc),
+        ("recursion_error", deep),
+    ):
+        jdir = tmp_path / f"job_{label}"
+        jdir.mkdir()
+        jobs_mod._atomic_write_json(
+            jdir / "meta.json",
+            {"job_id": f"job_{label}", "attempt_id": "a1", "mechanism": "subagent", "plane": "local", "state": "running"},
+        )
+        fresh = rt._commit_terminal_if_current(
+            jdir,
+            expected_attempt_id="a1",
+            terminal_state="ok",
+            result_payload={"job_id": f"job_{label}", "attempt_id": "a1", "status": "ok", "result": bad_val},
+        )
+        assert fresh is not None and fresh["state"] == "error", label
+        res_out = json.loads((jdir / "result.json").read_text(encoding="utf-8"))
+        assert res_out["error_kind"] == "result_serialization_error", label
+
+    # LF-08: blank/whitespace profile_env becomes None (or env fallback), never Path("").
+    monkeypatch.delenv("COLAB_WORKER_PROFILE_ENV", raising=False)
+    assert JobRuntime(base_url="http://127.0.0.1:8190/v1", profile_env="   ").profile_env is None
+    env_file = tmp_path / "fallback.env"
+    monkeypatch.setenv("COLAB_WORKER_PROFILE_ENV", str(env_file))
+    assert JobRuntime(base_url="http://127.0.0.1:8190/v1", profile_env="   ").profile_env == env_file

@@ -58,9 +58,11 @@ METRIC_RUNNING = "vllm:num_requests_running"  # [VERIFIED]
 _PROM_LINE_RE = re.compile(
     r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(?:[^}"]|"(?:\\.|[^"\\])*")*\})?\s+([^\s]+)'
 )
-_MAX_METRICS_BYTES = 2 * 1024 * 1024
+_MAX_METRICS_LINE_BYTES = 64 * 1024
+_MAX_METRICS_STREAM_BYTES = 16 * 1024 * 1024
 _ALLOWED_METRICS_CONTENT_TYPES = frozenset({"", "text/plain", "application/openmetrics-text"})
 _VLLM_METRIC_NAMES = (METRIC_KV_USAGE, METRIC_WAITING, METRIC_RUNNING)
+_VLLM_METRIC_NAME_BYTES = tuple(n.encode("ascii") for n in _VLLM_METRIC_NAMES)
 _DEFAULT_SYSTEM_PROMPT = (
     "You are a concise, evidence-driven assistant. Use the provided tools to inspect the "
     "workspace before drawing conclusions. When done, respond with the requested result."
@@ -409,30 +411,40 @@ class ConcurrencyPolicy:
             if key not in data:
                 continue
             val = data[key]
-            if (
-                isinstance(val, bool)
-                or not isinstance(val, (int, float))
-                or not math.isfinite(val)
-                or val <= 0
-            ):
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
                 raise ValueError(
                     f"Invalid float for ConcurrencyPolicy.{key}: {val!r} (must be finite > 0)."
                 )
-            kwargs[key] = float(val)
+            try:
+                fval = float(val)
+            except OverflowError as exc:
+                raise ValueError(
+                    f"Invalid float for ConcurrencyPolicy.{key}: {val!r} (value out of range)."
+                ) from exc
+            if not math.isfinite(fval) or fval <= 0:
+                raise ValueError(
+                    f"Invalid float for ConcurrencyPolicy.{key}: {val!r} (must be finite > 0)."
+                )
+            kwargs[key] = fval
         for key in float_unit:
             if key not in data:
                 continue
             val = data[key]
-            if (
-                isinstance(val, bool)
-                or not isinstance(val, (int, float))
-                or not math.isfinite(val)
-                or not (0.0 <= val <= 1.0)
-            ):
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
                 raise ValueError(
                     f"Invalid float for ConcurrencyPolicy.{key}: {val!r} (must be finite in [0.0, 1.0])."
                 )
-            kwargs[key] = float(val)
+            try:
+                fval = float(val)
+            except OverflowError as exc:
+                raise ValueError(
+                    f"Invalid float for ConcurrencyPolicy.{key}: {val!r} (value out of range)."
+                ) from exc
+            if not math.isfinite(fval) or not (0.0 <= fval <= 1.0):
+                raise ValueError(
+                    f"Invalid float for ConcurrencyPolicy.{key}: {val!r} (must be finite in [0.0, 1.0])."
+                )
+            kwargs[key] = fval
         policy = cls(**kwargs)
         if policy.kv_resume_threshold > policy.kv_pause_threshold:
             raise ValueError(
@@ -459,7 +471,6 @@ class MetricsSnapshot:
     kv_cache_usage: float
     requests_waiting: int
     requests_running: int = 0
-    fetched_at: float = 0.0
 
 
 def parse_vllm_metrics(text: str) -> MetricsSnapshot | None:
@@ -502,10 +513,15 @@ def parse_vllm_metrics(text: str) -> MetricsSnapshot | None:
     if not kv_values and not waiting_values:
         return None
 
+    waiting_sum = sum(waiting_values) if waiting_values else 0.0
+    running_sum = sum(running_values) if running_values else 0.0
+    if not math.isfinite(waiting_sum) or not math.isfinite(running_sum):
+        return None
+
     return MetricsSnapshot(
         kv_cache_usage=max(kv_values) if kv_values else 0.0,
-        requests_waiting=max(0, int(round(sum(waiting_values)))) if waiting_values else 0,
-        requests_running=max(0, int(round(sum(running_values)))) if running_values else 0,
+        requests_waiting=max(0, int(round(waiting_sum))),
+        requests_running=max(0, int(round(running_sum))),
     )
 
 
@@ -707,6 +723,20 @@ class AdaptiveConcurrencyController:
                 return "transient"
             return "unsupported"
 
+        total_bytes = 0
+        line_buf = bytearray()
+        skip_line = False
+        kept_lines: list[str] = []
+        saw_vllm = False
+        oversized = False
+
+        def _process_metrics_line(raw_line: bytes) -> None:
+            nonlocal saw_vllm
+            if any(nb in raw_line for nb in _VLLM_METRIC_NAME_BYTES):
+                saw_vllm = True
+            if raw_line.lstrip().startswith(_VLLM_METRIC_NAME_BYTES):
+                kept_lines.append(raw_line.decode("utf-8", errors="replace"))
+
         try:
             async with asyncio.timeout(self.policy.metrics_timeout_s):
                 async with http_client.stream("GET", self.metrics_url) as resp:
@@ -719,26 +749,60 @@ class AdaptiveConcurrencyController:
                     ct = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                     if ct not in _ALLOWED_METRICS_CONTENT_TYPES:
                         return _fail_status(), None
-                    buf = bytearray()
-                    oversized = False
                     async for chunk in resp.aiter_bytes():
                         if not chunk:
                             continue
-                        if len(buf) + len(chunk) > _MAX_METRICS_BYTES:
-                            need = max(0, _MAX_METRICS_BYTES - len(buf))
-                            if need:
-                                buf.extend(chunk[:need])
+                        if total_bytes + len(chunk) > _MAX_METRICS_STREAM_BYTES:
                             oversized = True
                             break
-                        buf.extend(chunk)
+                        total_bytes += len(chunk)
+                        pos = 0
+                        chunk_len = len(chunk)
+                        while pos < chunk_len:
+                            nl = chunk.find(b"\n", pos)
+                            seg_end = chunk_len if nl == -1 else nl
+                            seg_len = seg_end - pos
+                            if skip_line:
+                                if nl == -1:
+                                    break
+                                skip_line = False
+                                pos = nl + 1
+                                continue
+                            if len(line_buf) + seg_len > _MAX_METRICS_LINE_BYTES:
+                                prefix = (
+                                    bytes(line_buf) + chunk[pos : min(seg_end, pos + 128)]
+                                ).lstrip()
+                                if prefix.startswith(_VLLM_METRIC_NAME_BYTES):
+                                    saw_vllm = True
+                                    oversized = True
+                                    break
+                                line_buf.clear()
+                                if nl == -1:
+                                    skip_line = True
+                                    break
+                                pos = nl + 1
+                                continue
+                            if nl == -1:
+                                line_buf.extend(chunk[pos:seg_end])
+                                break
+                            if line_buf:
+                                line_buf.extend(chunk[pos:seg_end])
+                                raw_line = bytes(line_buf)
+                                line_buf.clear()
+                            else:
+                                raw_line = chunk[pos:seg_end]
+                            _process_metrics_line(raw_line)
+                            pos = nl + 1
+                        if oversized:
+                            break
         except (httpx.HTTPError, OSError, TimeoutError):
             return "transient", None
 
-        text = buf.decode("utf-8", errors="replace")
-        saw_vllm = any(name in text for name in _VLLM_METRIC_NAMES)
+        if not oversized and not skip_line and line_buf:
+            _process_metrics_line(bytes(line_buf))
         if oversized:
             return _fail_status(saw_vllm), None
-        snap = parse_vllm_metrics(text)
+        snap = parse_vllm_metrics("\n".join(kept_lines))
         if snap is None:
             return _fail_status(saw_vllm), None
         return "ok", snap
@@ -766,12 +830,7 @@ class AdaptiveConcurrencyController:
         assert snap is not None
         self._next_fetch_at = fetched_at + self.policy.refresh_interval_s
         self._metrics_available = True
-        self._last_snapshot = MetricsSnapshot(
-            kv_cache_usage=snap.kv_cache_usage,
-            requests_waiting=snap.requests_waiting,
-            requests_running=snap.requests_running,
-            fetched_at=fetched_at,
-        )
+        self._last_snapshot = snap
         waiting_throttle = (
             snap.requests_waiting > 0 and snap.kv_cache_usage >= self.policy.waiting_kv_gate
         )
@@ -1337,7 +1396,6 @@ async def run_worker(
                     estimator.calibrate(measured_bytes, response.prompt_tokens)
 
                 turn_metric = TurnMetrics(
-                    operator=operator,
                     reasoning_tokens=response.reasoning_tokens,
                     prompt_tokens=response.prompt_tokens,
                     completion_tokens=response.completion_tokens,

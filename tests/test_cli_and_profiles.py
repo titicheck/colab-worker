@@ -609,3 +609,9 @@ def test_cli_cmd_remote_exec_controller_and_profile_env_precedence(
     assert captured_rt[-1]._injected_controller is not None
     assert captured_rt[-1]._injected_controller.policy.kv_pause_threshold == 0.86
     assert captured_rt[-1]._injected_controller.policy.max_concurrency == 64
+
+
+def test_cli_int_or_str_rejects_non_ascii_digits() -> None:
+    assert cli._int_or_str("42") == 42
+    assert cli._int_or_str("²") == "²"
+    assert cli._int_or_str("٣") == "٣"

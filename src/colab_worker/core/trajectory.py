@@ -17,7 +17,6 @@ _MAX_ERROR_CHARS = 200
 class TurnMetrics:
     """Structured telemetry captured for a single model turn."""
 
-    operator: str = "default"
     reasoning_tokens: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -136,20 +135,8 @@ def _record_error(target: dict[str, Any] | WorkerSummary, raw_err: Any) -> None:
 def _ingest_worker(bucket: dict[str, Any], worker: dict[str, Any]) -> None:
     bucket["calls"] += 1
     turns = worker.get("turns") or []
-
-    if isinstance(turns, int):
-        bucket["turns"] += turns
-        turn_list: list[dict[str, Any]] = []
-    elif isinstance(turns, list):
-        bucket["turns"] += len(turns)
-        turn_list = turns
-    else:
-        turn_list = []
-
-    raw_rt = worker.get("reasoning_tokens")
-    has_worker_rt = isinstance(raw_rt, list) and len(raw_rt) > 0
-    if has_worker_rt:
-        bucket["reasoning_tokens"].extend(int(x) for x in raw_rt)
+    turn_list = turns if isinstance(turns, list) else []
+    bucket["turns"] += len(turn_list)
 
     turn_sat = 0
     turn_ctx = 0
@@ -160,7 +147,7 @@ def _ingest_worker(bucket: dict[str, Any], worker: dict[str, Any]) -> None:
     for t in turn_list:
         if not isinstance(t, dict):
             continue
-        if not has_worker_rt and "reasoning_tokens" in t and t["reasoning_tokens"] is not None:
+        if "reasoning_tokens" in t and t["reasoning_tokens"] is not None:
             bucket["reasoning_tokens"].append(int(t["reasoning_tokens"]))
         bucket["prompt_tokens"] += int(t.get("prompt_tokens") or 0)
         bucket["completion_tokens"] += int(t.get("completion_tokens") or 0)

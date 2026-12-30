@@ -36,6 +36,7 @@ from colab_worker.core.tools.builtins import (
     MAX_SEARCH_BYTES,
     _StreamSnapshot,
     _WindowsJobHandle,
+    _atomic_write_text,
     _build_bash_env,
     _format_process_output,
     _is_windowsapps_dir,
@@ -45,6 +46,7 @@ from colab_worker.core.tools.builtins import (
     _run_subprocess_sync,
     _truncate_search_text,
     build_sanitized_git_env,
+    resolve_search_target,
     validate_readonly_git_argv,
 )
 from colab_worker.core.tools.mcp_bridge import _make_mcp_invoker
@@ -226,6 +228,7 @@ def test_permission_modes_bash_git_and_coding_tools(tmp_path: Path) -> None:
     for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"):
         assert var not in sanitized
     assert sanitized["GIT_TERMINAL_PROMPT"] == "0"
+    assert sanitized["GIT_OPTIONAL_LOCKS"] == "0"
 
     reg_ro = ToolRegistry(permission_mode="read_only")
     register_builtin_tools(reg_ro, [tmp_path])
@@ -808,3 +811,43 @@ def test_read_write_jail_split_edit_replace_all_and_process_tracker(tmp_path: Pa
         return time.monotonic() - started
 
     assert run_async(_run_cancel()) < 5.0 and tracker.active_count == 0
+
+
+def test_resolve_search_target_and_atomic_write_text_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws = tmp_path / "ws"
+    sub = ws / "sub"
+    sub.mkdir(parents=True)
+    target_file = sub / "item.py"
+    target_file.write_text("line1\n", encoding="utf-8", newline="")
+    jail = PathJail([ws])
+
+    resolved, root, rel = resolve_search_target(jail, sub, "item.py")
+    assert resolved == target_file.resolve() and root == ws.resolve() and Path(rel) == Path("sub/item.py")
+
+    if os.name == "nt":
+        for bad in ("item.py:stream", "CON.txt", "trail."):
+            with pytest.raises(PermissionError):
+                resolve_search_target(jail, sub, bad)
+
+    # Atomic write creates brand-new file cleanly without copymode failure.
+    brand_new = sub / "brand_new.txt"
+    _atomic_write_text(brand_new, "hello\r\n")
+    assert brand_new.read_bytes() == b"hello\r\n"
+
+    # Existing file permissions are preserved on atomic replace.
+    existing = sub / "existing.txt"
+    existing.write_text("before\n", encoding="utf-8", newline="")
+    orig_mode = existing.stat().st_mode
+    _atomic_write_text(existing, "after\n")
+    assert existing.read_text(encoding="utf-8") == "after\n"
+    assert existing.stat().st_mode == orig_mode
+
+    # Temp file is cleaned up and original file untouched when os.replace fails.
+    def _boom_replace(_src: Any, _dst: Any) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(builtins_mod.os, "replace", _boom_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        _atomic_write_text(existing, "corrupted\n")
+    assert existing.read_text(encoding="utf-8") == "after\n"
+    assert list(sub.glob("*.tmp")) == []

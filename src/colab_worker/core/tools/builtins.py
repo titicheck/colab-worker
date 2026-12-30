@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -268,7 +269,13 @@ class PathJail:
                     self._validate_windows_segments(raw_path, re.split(r"[/\\]", rel))
                 return
 
-    def resolve(self, raw_path: str | Path, *, prefer_existing: bool = True) -> Path:
+    def resolve(
+        self,
+        raw_path: str | Path,
+        *,
+        prefer_existing: bool = True,
+        base_dir: Path | None = None,
+    ) -> Path:
         """Resolve a relative or absolute path strictly inside ``allowed_roots``."""
         raw_str = str(raw_path)
 
@@ -291,7 +298,12 @@ class PathJail:
             self._reject(raw_str)
 
         if prefer_existing:
-            for root in self.allowed_roots:
+            search_roots: Sequence[str] = (
+                [str(base_dir)] + list(self.allowed_roots)
+                if base_dir is not None
+                else self.allowed_roots
+            )
+            for root in search_roots:
                 candidate_real = os.path.realpath(os.path.join(root, raw_str))
                 if self._is_allowed(candidate_real) and os.path.exists(candidate_real):
                     if os.name == "nt":
@@ -326,6 +338,7 @@ def build_sanitized_git_env(
     env["GIT_ATTR_NOSYSTEM"] = "1"
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
     env["GIT_PAGER"] = "cat"
     env["PAGER"] = "cat"
     env["GIT_EDITOR"] = ":"
@@ -1158,8 +1171,8 @@ def _format_process_output(
     return text if text else "(no output)"
 
 
-def _require_rg(rg_binary: str | None) -> str:
-    resolved = rg_binary or shutil.which("rg")
+def _require_rg() -> str:
+    resolved = shutil.which("rg")
     if not resolved:
         raise FileNotFoundError("ripgrep ('rg') binary not found on PATH.")
     return resolved
@@ -1368,17 +1381,38 @@ def resolve_search_target(
     """
     if in_path is None or in_path == "":
         target = base_cwd
-    elif in_path.startswith("/") or in_path.startswith("\\") or Path(in_path).is_absolute():
-        target = read_jail.resolve(in_path, prefer_existing=True)
     else:
-        candidate_real = os.path.realpath(os.path.join(str(base_cwd), in_path))
-        if read_jail._is_allowed(candidate_real) and os.path.exists(candidate_real):
-            target = Path(candidate_real)
-        else:
-            target = read_jail.resolve(in_path, prefer_existing=True)
+        target = read_jail.resolve(in_path, prefer_existing=True, base_dir=base_cwd)
     root = read_jail.root_for(target)
     rel_target = os.path.relpath(str(target), str(root))
     return target, root, rel_target
+
+
+def _atomic_write_text(file_path: Path, content: str) -> None:
+    """Write UTF-8 text verbatim via a same-directory temp file and atomic replace."""
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(file_path.parent),
+        prefix=f".{file_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8", newline="")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(content)
+        if file_path.exists():
+            shutil.copymode(file_path, tmp_path)
+        os.replace(tmp_path, file_path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _read_line_bounded(handle: Any, max_bytes: int) -> tuple[bytes, bool, bool]:
@@ -1416,7 +1450,6 @@ def register_builtin_tools(
     allowed_roots: Sequence[str | Path],
     *,
     include_batch_search_alias: bool = False,
-    rg_binary: str | None = None,
     shell_mode: ShellMode | None = None,
     process_tracker: ProcessTracker | None = None,
 ) -> PathJail:
@@ -1586,7 +1619,7 @@ def register_builtin_tools(
         ignore_case: bool = False,
         max_bytes: int = MAX_SEARCH_BYTES,
     ) -> str:
-        rg_bin = _require_rg(rg_binary)
+        rg_bin = _require_rg()
         base_cwd = Path(read_jail.allowed_roots[0])
         target, root, rel_target = resolve_search_target(read_jail, base_cwd, path)
         if not target.exists():
@@ -1615,7 +1648,7 @@ def register_builtin_tools(
         path: str = ".",
         max_bytes: int = MAX_SEARCH_BYTES,
     ) -> str:
-        rg_bin = _require_rg(rg_binary)
+        rg_bin = _require_rg()
         base_cwd = Path(read_jail.allowed_roots[0])
         target, root, rel_target = resolve_search_target(read_jail, base_cwd, path)
         if not target.exists():
@@ -1789,8 +1822,7 @@ def register_builtin_tools(
                 )
             updated = content.replace(target, replacement, 1)
             applied = 1
-        with file_path.open("w", encoding="utf-8", newline="") as handle:
-            handle.write(updated)
+        _atomic_write_text(file_path, updated)
         return f"Updated '{path}' ({applied} replacement{'s' if applied != 1 else ''})."
 
     def write_file(path: str, content: str, overwrite: bool = False) -> str:
@@ -1800,8 +1832,7 @@ def register_builtin_tools(
         if file_path.exists() and file_path.is_dir():
             raise IsADirectoryError(f"Path is a directory, not a file: '{path}'.")
         file_path.parent.mkdir(parents=True, exist_ok=True)
-        with file_path.open("w", encoding="utf-8", newline="") as handle:
-            handle.write(content)
+        _atomic_write_text(file_path, content)
         return f"Wrote '{path}' ({len(content.encode('utf-8'))} bytes)."
 
     async def batch_search(
@@ -1868,7 +1899,7 @@ def register_builtin_tools(
                 sections.append(f"{header}\n{result}")
                 continue
 
-            rg_bin = _require_rg(rg_binary)
+            rg_bin = _require_rg()
             target, root, rel_target = resolve_search_target(read_jail, base_cwd, in_path)
             if not target.exists():
                 sections.append(f"{header}\n(path not found: {in_path or '.'})")

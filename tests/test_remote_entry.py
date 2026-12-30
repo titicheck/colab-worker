@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from conftest import init_git_repo
+from conftest import _create_win_junction, _remove_win_junction, init_git_repo
 
 from colab_worker.ops import remote_entry
 
@@ -34,24 +34,6 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
         errors="replace",
         check=True,
     )
-
-
-def _create_win_junction(link: Path, target: Path) -> None:
-    proc = subprocess.run(
-        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"mklink /J failed: {proc.stdout} {proc.stderr}"
-
-
-def _remove_win_junction(link: Path) -> None:
-    if os.path.lexists(link):
-        try:
-            os.rmdir(link)
-        except OSError:
-            pass
 
 
 # ---------------------------------------------------------------------------
@@ -342,7 +324,7 @@ def test_disposable_index_hostile_config_baseline_and_detach_protocol(
     (repo / ".gitattributes").write_text("*.txt diff=evil\n", encoding="utf-8", newline="\n")
 
     (repo / "keep.txt").write_text("modified\n", encoding="utf-8", newline="\n")
-    _git(repo, "rm", "--cached", "-q", "rm_cached.txt")
+    _git(repo, "rm", "-q", "rm_cached.txt")
     cjk_name = "测试.txt"
     glob_name = "a[1].txt"
     (repo / cjk_name).write_text("cjk\n", encoding="utf-8", newline="\n")
@@ -365,6 +347,13 @@ def test_disposable_index_hostile_config_baseline_and_detach_protocol(
     assert "deleted file mode" in patch_text
     assert "a/rm_cached.txt" in patch_text
     assert "cw_git_idx_" not in patch_text
+
+    # Working-tree-authoritative: git rm --cached with file still matching base is a no-op.
+    wt_repo = tmp_path / "wt_rm_cached"
+    wt_base = init_git_repo(wt_repo, initial_file="still_here.txt", content="same\n")
+    _git(wt_repo, "rm", "--cached", "-q", "still_here.txt")
+    wt_any, wt_rel, wt_files = remote_entry.export_git_patch(wt_repo, tmp_path / "wt_art", wt_base)
+    assert wt_any is False and wt_rel is None and wt_files == []
 
     clean_clone = tmp_path / "clean_apply"
     _git(tmp_path, "clone", "-q", str(repo), str(clean_clone))
@@ -825,3 +814,173 @@ def test_remote_entry_subreaper_helpers_and_anti_suicide(
         assert events.index("spawn") < events.index("sweep"), (mode, events)
         assert events.index("sweep") < events.index("export_patch"), (mode, events)
         assert rc == (0 if mode == "normal" else 128 + signal.SIGTERM)
+
+
+def test_export_git_patch_two_pass_adversarial_and_clean_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "adv_repo"
+    base_sha = init_git_repo(repo, initial_file="base.txt", content="base\n")
+    (repo / ".gitignore").write_text("*.ign\n", encoding="utf-8", newline="\n")
+    (repo / "rm_recreate.txt").write_text("orig\n", encoding="utf-8", newline="\n")
+    (repo / "swap_file").write_text("was-file\n", encoding="utf-8", newline="\n")
+    (repo / "swap_dir").mkdir()
+    (repo / "swap_dir" / "inner.txt").write_text("was-dir\n", encoding="utf-8", newline="\n")
+    _git(repo, "add", ".gitignore", "rm_recreate.txt", "swap_file", "swap_dir/inner.txt")
+    _git(repo, "commit", "-q", "--no-gpg-sign", "-m", "setup")
+    base_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    # Committed force-added ignored files (kept, deleted, replaced by dir, renamed).
+    (repo / "kept.ign").write_text("kept-v1\n", encoding="utf-8", newline="\n")
+    (repo / "gone.ign").write_text("gone-v1\n", encoding="utf-8", newline="\n")
+    (repo / "dir_repl.ign").write_text("file-v1\n", encoding="utf-8", newline="\n")
+    (repo / "orig.ign").write_text("moved-v1\n", encoding="utf-8", newline="\n")
+    _git(repo, "add", "-f", "kept.ign", "gone.ign", "dir_repl.ign", "orig.ign")
+    _git(repo, "commit", "-q", "--no-gpg-sign", "-m", "add ignored")
+
+    # Mutations on top of commit.
+    (repo / "kept.ign").write_text("kept-v2\n", encoding="utf-8", newline="\n")
+    (repo / "gone.ign").unlink()
+    (repo / "dir_repl.ign").unlink()
+    (repo / "dir_repl.ign").mkdir()
+    (repo / "dir_repl.ign" / "nested.ign").write_text("should-not-leak\n", encoding="utf-8", newline="\n")
+    _git(repo, "mv", "-f", "orig.ign", "moved.ign")
+    _git(repo, "commit", "-q", "--no-gpg-sign", "-m", "rename ignored")
+
+    _git(repo, "rm", "-q", "rm_recreate.txt")
+    (repo / "rm_recreate.txt").write_text("recreated\n", encoding="utf-8", newline="\n")
+    (repo / "swap_file").unlink()
+    (repo / "swap_file").mkdir()
+    (repo / "swap_file" / "child.txt").write_text("now-dir\n", encoding="utf-8", newline="\n")
+    shutil.rmtree(repo / "swap_dir")
+    (repo / "swap_dir").write_text("now-file\n", encoding="utf-8", newline="\n")
+    (repo / "untracked_secret.ign").write_text("must-ignore\n", encoding="utf-8", newline="\n")
+
+    poison_dir = tmp_path / "poison_git"
+    poison_dir.mkdir()
+    poison_idx = tmp_path / "poison.idx"
+    poison_idx.write_bytes(b"corrupt")
+    with monkeypatch.context() as mp:
+        mp.setenv("GIT_DIR", str(poison_dir))
+        mp.setenv("GIT_INDEX_FILE", str(poison_idx))
+        mp.setenv("GIT_WORK_TREE", str(tmp_path))
+        changed_any, patch_rel, changed = remote_entry.export_git_patch(
+            repo, tmp_path / "adv_art", base_sha
+        )
+
+    assert changed_any is True
+    assert patch_rel == "artifacts/remote.patch"
+    assert "kept.ign" in changed
+    assert "moved.ign" in changed
+    assert "rm_recreate.txt" in changed
+    assert "gone.ign" not in changed
+    assert "untracked_secret.ign" not in changed
+    assert not any("nested.ign" in c for c in changed)
+    assert "swap_file/child.txt" in changed
+    assert "swap_dir" in changed
+
+    patch_path = tmp_path / "adv_art" / "remote.patch"
+    clean_clone = tmp_path / "adv_clean"
+    _git(tmp_path, "clone", "-q", str(repo), str(clean_clone))
+    _git(clean_clone, "checkout", "-q", base_sha)
+    chk = subprocess.run(
+        ["git", "apply", "--check", str(patch_path)],
+        cwd=str(clean_clone),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert chk.returncode == 0, chk.stderr
+
+
+def test_remote_entry_reserved_names_dup_archive_and_detach_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # LF-03: CONIN$ and CONOUT$ rejected.
+    for bad in ("CONIN$", "CONOUT$", "conin$.txt", "conout$.log"):
+        with pytest.raises(ValueError):
+            remote_entry.validate_job_id(bad)
+        with pytest.raises(ValueError, match="reserved"):
+            remote_entry._validate_archive_path(f"dir/{bad}")
+
+    def _build_tar(path: Path, entries: list[tuple[str, bytes | None]]) -> Path:
+        with tarfile.open(path, "w:gz") as tf:
+            for name, data in entries:
+                ti = tarfile.TarInfo(name=name)
+                if data is None:
+                    ti.type = tarfile.DIRTYPE
+                    tf.addfile(ti)
+                else:
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
+        return path
+
+    # LF-06: duplicate regular file rejected.
+    dup_tar = _build_tar(tmp_path / "dup.tar.gz", [("a.txt", b"1"), ("a.txt", b"2")])
+    with pytest.raises(ValueError, match="Duplicate"):
+        remote_entry.extract_archive_safely(dup_tar, tmp_path / "dest_dup")
+
+    # LF-06: symmetric darwin case-fold rejects Dir/a.txt vs dir (file).
+    darwin_tar = _build_tar(tmp_path / "darwin.tar.gz", [("dir", b"file"), ("Dir/a.txt", b"x")])
+    with monkeypatch.context() as mp:
+        mp.setattr(remote_entry.sys, "platform", "darwin")
+        with pytest.raises(ValueError, match="collision"):
+            remote_entry.extract_archive_safely(darwin_tar, tmp_path / "dest_darwin")
+
+    # LF-06: linux preserves exact case (no collision when normcase is identity).
+    linux_tar = _build_tar(tmp_path / "linux.tar.gz", [("dir", b"file"), ("Dir/a.txt", b"x")])
+    with monkeypatch.context() as mp:
+        mp.setattr(remote_entry.sys, "platform", "linux")
+        mp.setattr(remote_entry.os.path, "normcase", lambda p: p)
+        if os.name != "nt":
+            out = remote_entry.extract_archive_safely(linux_tar, tmp_path / "dest_linux")
+            assert sorted(out) == ["Dir/a.txt", "dir"]
+        else:
+            # On Windows NTFS the key helper itself is still case-sensitive under patched linux+normcase.
+            # Skip actual NTFS write collision since OS filesystem is case-insensitive.
+            pass
+
+    # LF-07: _DETACH_READY_TIMEOUT_S kills hung child cleanly without hanging.
+    killed: list[str] = []
+    waited: list[float | None] = []
+    closed: list[str] = []
+
+    class _HungPipe:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def readline(self, _size: int = -1) -> bytes:
+            time.sleep(2.0)
+            return b""
+
+        def read(self) -> bytes:
+            return b""
+
+        def close(self) -> None:
+            closed.append(self.name)
+
+    class _HungProc:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            self.stdout = _HungPipe("stdout")
+            self.stderr = _HungPipe("stderr")
+            self.returncode: int | None = None
+
+        def kill(self) -> None:
+            killed.append("kill")
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            waited.append(timeout)
+            return -9
+
+    stderr_buf = io.StringIO()
+    with monkeypatch.context() as mp:
+        mp.setattr(remote_entry, "_DETACH_READY_TIMEOUT_S", 0.05)
+        mp.setattr(remote_entry.subprocess, "Popen", _HungProc)
+        mp.setattr(remote_entry.sys, "stderr", stderr_buf)
+        rc = remote_entry.main(["--detach"])
+    assert rc == 1
+    assert killed == ["kill"]
+    assert waited == [5.0]
+    assert set(closed) == {"stdout", "stderr"}
+    assert "READY" in stderr_buf.getvalue()
