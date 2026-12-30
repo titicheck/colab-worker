@@ -125,7 +125,7 @@ select_profile_env() {
   #   8.0 <= cc < 9.0 & vram >= 36000  -> a100-40g.env (sm80, covers A100 40GB & 80GB)
   #   otherwise                        -> fail-fast error requiring explicit PROFILE_ENV
   tier="$(
-    python3 - "$compute_cap" "$vram_mib" <<'PY'
+    "${CW_PYTHON:-python3}" - "$compute_cap" "$vram_mib" <<'PY'
 import sys
 
 try:
@@ -160,7 +160,7 @@ ensure_dependencies() {
   local pkgs=()
   local check_out
   check_out="$(
-    python3 - "${VLLM_VERSION:-}" "${TRANSFORMERS_VERSION:-}" "${TOKENIZERS_VERSION:-}" <<'PY'
+    "${CW_PYTHON:-python3}" - "${VLLM_VERSION:-}" "${TRANSFORMERS_VERSION:-}" "${TOKENIZERS_VERSION:-}" <<'PY'
 import importlib.metadata as md
 import sys
 
@@ -189,7 +189,7 @@ PY
     if command -v uv >/dev/null 2>&1; then
       uv pip install --system "${pkgs[@]}" || return 1
     else
-      python3 -m pip install -U "${pkgs[@]}" || return 1
+      "${CW_PYTHON:-python3}" -m pip install -U "${pkgs[@]}" || return 1
     fi
   else
     echo "[SERVE] Python dependencies already match profile pins."
@@ -302,7 +302,7 @@ launch_and_wait() {
   probe_raw="$(_raw_probe_host "$host")"
   probe_url="$(_url_probe_host "$host")"
 
-  if python3 - "$probe_raw" "$port" <<'PY' >/dev/null 2>&1
+  if "${CW_PYTHON:-python3}" - "$probe_raw" "$port" <<'PY' >/dev/null 2>&1
 import socket, sys
 host, port = sys.argv[1], int(sys.argv[2])
 try:

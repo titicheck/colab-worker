@@ -15,7 +15,6 @@ from typing import Any
 
 import httpx
 import pytest
-from conftest import run_async
 
 from colab_worker.core import client as client_mod
 from colab_worker.core.client import ClientConfig, InferenceClient, ProfileRegistry, parse_env_file
@@ -77,7 +76,7 @@ def _fake_workflow_result(value: Any = None, *, traj: str | None = None) -> Work
     )
 
 
-def test_qwen4_presets_schema_and_no_echo_reasoning_on_wire() -> None:
+async def test_qwen4_presets_schema_and_no_echo_reasoning_on_wire() -> None:
     reg = ProfileRegistry(profiles_dir=PROFILES_DIR)
     assert reg.list_presets() == ["qwen4-high", "qwen4-low", "qwen4-none", "qwen4-xhigh"]
     assert "qwen4-med" not in reg.list_presets()
@@ -121,16 +120,9 @@ def test_qwen4_presets_schema_and_no_echo_reasoning_on_wire() -> None:
             json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
         )
 
-    async def _run_calls() -> None:
-        async with InferenceClient(
-            ClientConfig(base_url="http://mock.local/v1", stream=False),
-            registry=reg,
-            transport=httpx.MockTransport(handler),
-        ) as client:
-            await client.chat([{"role": "user", "content": "hi"}], preset="qwen4-none")
-            await client.chat([{"role": "user", "content": "think"}], preset="qwen4-high")
-
-    run_async(_run_calls())
+    async with InferenceClient(ClientConfig(base_url="http://mock.local/v1", stream=False), registry=reg, transport=httpx.MockTransport(handler)) as client:
+        await client.chat([{"role": "user", "content": "hi"}], preset="qwen4-none")
+        await client.chat([{"role": "user", "content": "think"}], preset="qwen4-high")
     assert len(captured_payloads) == 2
     assert "echo_reasoning" not in captured_payloads[0]
     assert captured_payloads[0]["chat_template_kwargs"] == {"preserve_thinking": False}
@@ -437,7 +429,7 @@ def test_cli_cache_env_resolution_detect_and_dim_dedup(
         "--sm-arch", "sm120", "--vllm-version", "0.36.0", "--torch-version", "2.14.0+cu130",
         "--cuda-version", "13.0", "--python-version", "3.13.18",
     ]
-    # S1:W-12: presence semantics (unset vs explicit empty env var).
+    # Presence semantics (unset vs explicit empty env var).
     monkeypatch.delenv("INDEXER_KV_DTYPE", raising=False)
     ns_unset = parser.parse_args(common)
     env_unset = cli._resolve_cache_env(ns_unset)
@@ -495,7 +487,7 @@ def test_cli_cache_env_resolution_detect_and_dim_dedup(
     assert "--tag" in captured["cmd"] and "--cache-dir" in captured["cmd"]
 
 
-def test_cli_no_persist_sigterm_json_errors_and_jobs_lifecycle(
+async def test_cli_no_persist_sigterm_json_errors_and_jobs_lifecycle(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -513,29 +505,26 @@ def test_cli_no_persist_sigterm_json_errors_and_jobs_lifecycle(
         assert wpol.client_config.compress_requests is True and alias_flag is True
     reset_concurrency_controllers()
 
-    async def _test_sigterm() -> None:
-        cb_holder: list[Any] = []
-        loop = asyncio.get_running_loop()
-        orig_os_name, orig_add, orig_rem = os.name, loop.add_signal_handler, loop.remove_signal_handler
-        try:
-            with monkeypatch.context() as mp:
-                mp.setattr(os, "name", "posix")
-                mp.setattr(loop, "add_signal_handler", lambda _sig, cb: cb_holder.append(cb))
-                mp.setattr(loop, "remove_signal_handler", lambda _sig: None)
+    cb_holder: list[Any] = []
+    loop = asyncio.get_running_loop()
+    orig_os_name, orig_add, orig_rem = os.name, loop.add_signal_handler, loop.remove_signal_handler
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "name", "posix")
+            mp.setattr(loop, "add_signal_handler", lambda _sig, cb: cb_holder.append(cb))
+            mp.setattr(loop, "remove_signal_handler", lambda _sig: None)
 
-                async def _shielded() -> str:
-                    if cb_holder:
-                        cb_holder[0]()
-                    return "normal_return"
+            async def _shielded() -> str:
+                if cb_holder:
+                    cb_holder[0]()
+                return "normal_return"
 
-                with pytest.raises(asyncio.CancelledError):
-                    await asyncio.create_task(cli._run_with_sigterm(_shielded))
-        finally:
-            assert (os.name, loop.add_signal_handler, loop.remove_signal_handler) == (orig_os_name, orig_add, orig_rem)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.create_task(cli._run_with_sigterm(_shielded))
+    finally:
+        assert (os.name, loop.add_signal_handler, loop.remove_signal_handler) == (orig_os_name, orig_add, orig_rem)
 
-    run_async(_test_sigterm())
-
-    # F3-03 Option A: persisted --json emits error_kind & error_message.
+    # Persisted --json emits error_kind & error_message.
     fake_handle = SimpleNamespace(job_id="abc123def456", run_dir=tmp_path / "run_dir")
     fake_res = {"status": "error", "result": None, "text": "", "error_kind": "worker_timeout", "error_message": "timed out after 5s", "summary": {}}
     monkeypatch.setattr(cli, "_run_persisted_cli_job", lambda args, starter: (fake_handle, fake_res))

@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import run_async
 
 from colab_worker.core.context import (
     _HANDOFF_MARKER,
@@ -53,33 +52,14 @@ def _build_conversation(num_turns: int, tool_len: int) -> list[dict[str, Any]]:
         {"role": "user", "content": "Turn 0 task prompt."},
     ]
     for i in range(num_turns):
-        call_id = f"call_{i}"
-        path = "dup.py" if i in (0, 2) else f"file_{i}.py"
-        msgs.append(
-            {
-                "role": "assistant",
-                "content": f"Step {i}",
-                "reasoning": f"long thinking {i} " * 40,
-                "reasoning_content": f"fallback thinking {i}",
-                "tool_calls": [
-                    {
-                        "id": call_id,
-                        "type": "function",
-                        "function": {
-                            "name": "read_file",
-                            "arguments": json.dumps({"Path": path, "StartLine": 1, "EndLine": 50}),
-                        },
-                    }
-                ],
-            }
-        )
+        call_id, path = f"call_{i}", ("dup.py" if i in (0, 2) else f"file_{i}.py")
+        msgs.append({
+            "role": "assistant", "content": f"Step {i}",
+            "reasoning": f"long thinking {i} " * 40, "reasoning_content": f"fallback thinking {i}",
+            "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"Path": path, "StartLine": 1, "EndLine": 50})}}],
+        })
         msgs.append({"role": "tool", "tool_call_id": call_id, "content": f"HEAD_{i}_" + ("x" * tool_len) + f"_TAIL_{i}"})
     return msgs
-
-
-# ---------------------------------------------------------------------------
-# schema.py
-# ---------------------------------------------------------------------------
 
 
 def test_schema_validation_pass_and_concise_diagnostics() -> None:
@@ -154,7 +134,7 @@ def test_schema_code_fence_and_finish_unwrap() -> None:
 
 
 def test_schema_strict_json_linear_fence_ascii_and_anyof() -> None:
-    # S1:DEF-19: non-finite & >4300-digit ints raise json.JSONDecodeError.
+    # Non-finite & >4300-digit ints raise json.JSONDecodeError.
     for bad in ("NaN", "Infinity", "-Infinity", '{"x": NaN}', b'{"x": Infinity}', "9" * 5000):
         with pytest.raises(json.JSONDecodeError):
             parse_json_strict(bad)
@@ -175,7 +155,7 @@ def test_schema_strict_json_linear_fence_ascii_and_anyof() -> None:
     )
     assert (norm_args["n"], norm_args["num"], norm_count) == (huge, huge, 0)
 
-    # S1:DEF-33: linear fence scanner.
+    # Linear fence scanner.
     assert strip_code_fence('```c++\r\n{"a":1}\r\n  ```  ') == '{"a":1}'
     assert strip_code_fence("```\n```") == ""
     assert strip_code_fence("```py\n```nested\nx\n```\n```") == "```nested\nx\n```"
@@ -190,13 +170,7 @@ def test_schema_strict_json_linear_fence_ascii_and_anyof() -> None:
     assert normalize_arguments({"x": {"count": "5"}}, {"type": "object", "properties": {"x": two_obj}}) == ({"x": {"count": "5"}}, 0)
 
 
-# ---------------------------------------------------------------------------
-# context.py
-# ---------------------------------------------------------------------------
-
-
 def test_context_watermarks_262k_vs_131k() -> None:
-    # S1:W-04: compute_watermarks returns 2-tuple.
     pol = ContextPolicy()
     assert pol.stage1_eff_ratio == pytest.approx(0.85)
     assert pol.stage2_eff_ratio == pytest.approx(0.92)
@@ -223,22 +197,22 @@ def test_token_estimator_calibration_and_tokens_for_bytes() -> None:
     assert est.calibrate(10, 100_000) >= 1.0
 
 
-def test_context_append_only_below_stage1() -> None:
+async def test_context_append_only_below_stage1() -> None:
     msgs = _build_conversation(num_turns=6, tool_len=500)
     before_json = json.dumps(msgs, ensure_ascii=False, separators=(",", ":"))
-    res = run_async(compact_messages_async(msgs, max_model_len=262_144, max_tokens=28_672, estimator=TokenEstimator()))
+    res = await compact_messages_async(msgs, max_model_len=262_144, max_tokens=28_672, estimator=TokenEstimator())
     assert res.edited is False and res.stage == 0 and res.messages is msgs
     assert json.dumps(res.messages, ensure_ascii=False, separators=(",", ":")) == before_json
 
 
-def test_context_stage1_batch_edit_and_stage2_fallback() -> None:
+async def test_context_stage1_batch_edit_and_stage2_fallback() -> None:
     msgs = _build_conversation(num_turns=8, tool_len=6000)
     orig_snapshot = json.dumps(msgs, ensure_ascii=False)
     est = TokenEstimator(bytes_per_token=1.0)
     pol = ContextPolicy(keep_recent_turns=4, middle_head_chars=2000, middle_tail_chars=2000)
     max_len = int(est.estimate_messages(msgs) / 0.86) + 4096 + pol.reserve_safety_margin
 
-    res = run_async(compact_messages_async(msgs, max_model_len=max_len, max_tokens=4096, estimator=est, policy=pol))
+    res = await compact_messages_async(msgs, max_model_len=max_len, max_tokens=4096, estimator=est, policy=pol)
     assert json.dumps(msgs, ensure_ascii=False) == orig_snapshot
     assert (res.edited, res.stage, res.summarized, res.summary_fallback) == (True, 1, False, False)
     assert (res.reasoning_stripped, res.deduped_reads, res.trimmed_tool_outputs) == (4, 1, 3)
@@ -250,9 +224,9 @@ def test_context_stage1_batch_edit_and_stage2_fallback() -> None:
     for turn_idx in (4, 5, 6, 7):
         assert "reasoning" in res.messages[2 + turn_idx * 2]
 
-    # S1:CUT-09: Stage-2 emergency fallback.
+    # Stage-2 emergency fallback.
     s2_max_len = int(res.est_tokens_after / 0.94) + 2048 + pol.reserve_safety_margin
-    res_s2 = run_async(compact_messages_async(msgs, max_model_len=s2_max_len, max_tokens=2048, estimator=est, policy=pol))
+    res_s2 = await compact_messages_async(msgs, max_model_len=s2_max_len, max_tokens=2048, estimator=est, policy=pol)
     assert (res_s2.edited, res_s2.stage, res_s2.summarized, res_s2.summary_fallback) == (True, 2, False, True)
     assert res_s2.reasoning_stripped == 6
     t4_content = res_s2.messages[2 + 4 * 2 + 1]["content"]
@@ -261,7 +235,7 @@ def test_context_stage1_batch_edit_and_stage2_fallback() -> None:
         assert "reasoning" in res_s2.messages[2 + turn_idx * 2]
 
 
-def test_context_async_hybrid_compaction_summary_and_fallbacks() -> None:
+async def test_context_async_hybrid_compaction_summary_and_fallbacks() -> None:
     pol = ContextPolicy(keep_recent_turns=4, middle_head_chars=2000, middle_tail_chars=2000)
     est = TokenEstimator(bytes_per_token=1.0)
     msgs = _build_conversation(num_turns=8, tool_len=6000)
@@ -270,11 +244,11 @@ def test_context_async_hybrid_compaction_summary_and_fallbacks() -> None:
     async def _never_called(_summary_msgs: Any, _max_tok: int) -> str:
         raise AssertionError("summarizer must not be called below Stage-2")
 
-    res_s0 = run_async(compact_messages_async(msgs, max_model_len=int(full_tokens / 0.50) + 4096 + pol.reserve_safety_margin, max_tokens=4096, estimator=est, policy=pol, summarizer=_never_called))
+    res_s0 = await compact_messages_async(msgs, max_model_len=int(full_tokens / 0.50) + 4096 + pol.reserve_safety_margin, max_tokens=4096, estimator=est, policy=pol, summarizer=_never_called)
     assert (res_s0.stage, res_s0.edited) == (0, False) and res_s0.messages is msgs
 
     s1_max_len = int(full_tokens / 0.86) + 4096 + pol.reserve_safety_margin
-    res_s1 = run_async(compact_messages_async(msgs, max_model_len=s1_max_len, max_tokens=4096, estimator=est, policy=pol, summarizer=_never_called))
+    res_s1 = await compact_messages_async(msgs, max_model_len=s1_max_len, max_tokens=4096, estimator=est, policy=pol, summarizer=_never_called)
     assert (res_s1.stage, res_s1.edited, res_s1.summarized) == (1, True, False)
 
     s2_max_len = int(res_s1.est_tokens_after / 0.94) + 2048 + pol.reserve_safety_margin
@@ -293,7 +267,7 @@ def test_context_async_hybrid_compaction_summary_and_fallbacks() -> None:
         captured_max_tok.append(max_tok)
         return handoff_body
 
-    res_s2 = run_async(compact_messages_async(msgs, max_model_len=s2_max_len, max_tokens=2048, estimator=est, policy=pol, summarizer=_ok_summarizer))
+    res_s2 = await compact_messages_async(msgs, max_model_len=s2_max_len, max_tokens=2048, estimator=est, policy=pol, summarizer=_ok_summarizer)
     assert (res_s2.stage, res_s2.edited, res_s2.summarized, res_s2.summary_fallback, res_s2.summarized_message_count) == (2, True, True, False, 12)
     assert captured_max_tok == [8192]
     for heading in ("## Goal & Constraints", "## Verified Facts & Evidence (file:line)", "## Eliminated Branches / Checked & Clean", "## Open Clues & Anomalies", "## Immediate Next Steps"):
@@ -303,8 +277,8 @@ def test_context_async_hybrid_compaction_summary_and_fallbacks() -> None:
     assert "[CONTEXT COMPACTION HANDOFF" in res_s2.messages[2]["content"] and handoff_body in res_s2.messages[2]["content"]
 
     msgs_user_tail = _build_conversation(num_turns=6, tool_len=6000) + [{"role": "user", "content": "Follow-up A"}, {"role": "assistant", "content": "Answer A"}]
-    res_s1_u = run_async(compact_messages_async(msgs_user_tail, max_model_len=int(est.estimate_messages(msgs_user_tail) / 0.86) + 4096 + 2048, max_tokens=4096, estimator=est, policy=pol))
-    res_s2_u = run_async(compact_messages_async(msgs_user_tail, max_model_len=int(res_s1_u.est_tokens_after / 0.94) + 2048 + 2048, max_tokens=2048, estimator=est, policy=pol, summarizer=_ok_summarizer))
+    res_s1_u = await compact_messages_async(msgs_user_tail, max_model_len=int(est.estimate_messages(msgs_user_tail) / 0.86) + 4096 + 2048, max_tokens=4096, estimator=est, policy=pol)
+    res_s2_u = await compact_messages_async(msgs_user_tail, max_model_len=int(res_s1_u.est_tokens_after / 0.94) + 2048 + 2048, max_tokens=2048, estimator=est, policy=pol, summarizer=_ok_summarizer)
     assert res_s2_u.summarized is True and [m["role"] for m in res_s2_u.messages] == ["system", "user", "assistant", "user", "assistant"]
     assert res_s2_u.messages[3]["content"] == "Follow-up A"
     assert len(build_compaction_summary_messages(msgs[2:14], max_input_bytes=2500)[1]["content"]) <= 2500
@@ -316,11 +290,11 @@ def test_context_async_hybrid_compaction_summary_and_fallbacks() -> None:
         return "   \n  "
 
     for fn in (_boom, _empty):
-        r_fb = run_async(compact_messages_async(msgs, max_model_len=s2_max_len, max_tokens=2048, estimator=est, policy=pol, summarizer=fn))
+        r_fb = await compact_messages_async(msgs, max_model_len=s2_max_len, max_tokens=2048, estimator=est, policy=pol, summarizer=fn)
         assert (r_fb.stage, r_fb.summarized, r_fb.summary_fallback) == (2, False, True)
 
 
-def test_context_upgrades_goal_utf8_handoff_antithrash_and_fallback_trim() -> None:
+async def test_context_upgrades_goal_utf8_handoff_antithrash_and_fallback_trim() -> None:
     pol = ContextPolicy()
     assert pol.stage1_relief_ratio == pytest.approx(0.80)
     assert (pol.stage2_summary_thinking_cap, pol.stage2_goal_max_bytes) == (4096, 8192)
@@ -352,7 +326,7 @@ def test_context_upgrades_goal_utf8_handoff_antithrash_and_fallback_trim() -> No
         seen_summary_user.append(summary_msgs[1]["content"])
         return "## Goal & Constraints\nKept goal.\n## Verified Facts & Evidence (file:line)\nDone."
 
-    res_esc = run_async(compact_messages_async(tiny_save_msgs, max_model_len=thrash_max_len, max_tokens=2048, estimator=est, policy=pol, summarizer=_cap_sum, summary_output_reserve=12288))
+    res_esc = await compact_messages_async(tiny_save_msgs, max_model_len=thrash_max_len, max_tokens=2048, estimator=est, policy=pol, summarizer=_cap_sum, summary_output_reserve=12288)
     assert (res_esc.stage, res_esc.summarized) == (2, True)
     assert "<task_goal>\nExact Turn-0 user goal for compaction.\n</task_goal>" in seen_summary_user[0]
 
@@ -361,7 +335,7 @@ def test_context_upgrades_goal_utf8_handoff_antithrash_and_fallback_trim() -> No
     for i in range(4):
         fb_msgs.append({"role": "assistant", "content": f"s{i}", "tool_calls": [{"id": f"f{i}", "type": "function", "function": {"name": "read_file", "arguments": f'{{"path":"p{i}.py"}}'}}]})
         fb_msgs.append({"role": "tool", "tool_call_id": f"f{i}", "content": f"H{i}_" + ("Q" * 12000) + f"_T{i}"})
-    fb_res = run_async(compact_messages_async(fb_msgs, max_model_len=22000, max_tokens=2048, estimator=TokenEstimator(bytes_per_token=1.0), policy=pol, summarizer=None))
+    fb_res = await compact_messages_async(fb_msgs, max_model_len=22000, max_tokens=2048, estimator=TokenEstimator(bytes_per_token=1.0), policy=pol, summarizer=None)
     assert (fb_res.stage, fb_res.summary_fallback) == (2, True)
     assert "...[truncated " in fb_res.messages[-1]["content"] and len(fb_res.messages[-1]["content"]) < 2000
     assert fb_res.messages[-1]["content"].startswith("H3_") and fb_res.messages[-1]["content"].endswith("_T3")
@@ -391,7 +365,7 @@ def test_context_read_key_handoff_spoof_and_trim_bounds() -> None:
     assert _is_read_file_error_msg({"role": "tool", "content": "(start_line 99 exceeds file length)"}) is True
 
 
-def test_context_compaction_headroom_non_reduction_and_tools_wire_budget() -> None:
+async def test_context_compaction_headroom_non_reduction_and_tools_wire_budget() -> None:
     msgs_goal = build_compaction_summary_messages([{"role": "user", "content": "m"}], goal_prompt="G" * 500, goal_max_bytes=50)
     assert ("G" * 60) not in msgs_goal[1]["content"]
 
@@ -417,16 +391,16 @@ def test_context_compaction_headroom_non_reduction_and_tools_wire_budget() -> No
     async def _sum_boom(_m: Any, _cap: int) -> str:
         raise RuntimeError("boom-sum")
 
-    res_tiny = run_async(compact_messages_async(long_msgs, max_model_len=1500, max_tokens=200, estimator=est, policy=pol, summarizer=_sum_never, summary_output_reserve=1200))
+    res_tiny = await compact_messages_async(long_msgs, max_model_len=1500, max_tokens=200, estimator=est, policy=pol, summarizer=_sum_never, summary_output_reserve=1200)
     assert called["sum"] == 0 and res_tiny.summary_fallback is True and "insufficient_headroom" in (res_tiny.summary_error or "")
     assert res_tiny.messages[0]["content"] == "SYS" and res_tiny.messages[1]["content"] == "TURN0_GOAL"
     assert len(res_tiny.messages[2]["content"]) < 600 and len(res_tiny.messages[3]["content"]) < 600
     assert res_tiny.messages[3]["tool_calls"][0]["id"] == "tc1"
 
-    res_bloat = run_async(compact_messages_async(long_msgs, max_model_len=8000, max_tokens=200, estimator=est, policy=pol, summarizer=_sum_bloat, summary_output_reserve=500))
+    res_bloat = await compact_messages_async(long_msgs, max_model_len=8000, max_tokens=200, estimator=est, policy=pol, summarizer=_sum_bloat, summary_output_reserve=500)
     assert res_bloat.summarized is False and res_bloat.summary_fallback is True and "non_reduction" in (res_bloat.summary_error or "")
 
-    res_err = run_async(compact_messages_async(long_msgs, max_model_len=8000, max_tokens=200, estimator=est, policy=pol, summarizer=_sum_boom, summary_output_reserve=500))
+    res_err = await compact_messages_async(long_msgs, max_model_len=8000, max_tokens=200, estimator=est, policy=pol, summarizer=_sum_boom, summary_output_reserve=500)
     assert res_err.summary_error == "RuntimeError: boom-sum"
 
     # Tools wire budget & escape-heavy JSON wire byte capping.
@@ -452,15 +426,10 @@ def test_context_compaction_headroom_non_reduction_and_tools_wire_budget() -> No
         {"role": "assistant", "content": "C" * 1200}, {"role": "user", "content": "W" * 1200},
     ]
     huge_tools = [{"type": "function", "function": {"name": "t", "description": "T" * 16000, "parameters": {"type": "object"}}}]
-    res_no = run_async(compact_messages_async(big_msgs, max_model_len=12000, max_tokens=1000, estimator=est, policy=ContextPolicy(reserve_safety_margin=1000, stage2_summary_max_tokens=500), summarizer=_cap_summarizer))
-    res_with = run_async(compact_messages_async(big_msgs, max_model_len=12000, max_tokens=1000, estimator=est, policy=ContextPolicy(reserve_safety_margin=1000, stage2_summary_max_tokens=500), summarizer=_cap_summarizer, tools=huge_tools))
+    res_no = await compact_messages_async(big_msgs, max_model_len=12000, max_tokens=1000, estimator=est, policy=ContextPolicy(reserve_safety_margin=1000, stage2_summary_max_tokens=500), summarizer=_cap_summarizer)
+    res_with = await compact_messages_async(big_msgs, max_model_len=12000, max_tokens=1000, estimator=est, policy=ContextPolicy(reserve_safety_margin=1000, stage2_summary_max_tokens=500), summarizer=_cap_summarizer, tools=huge_tools)
     assert res_no.stage == 0 and res_with.stage == 2 and seen_summary_msgs
     assert est.measure_bytes(seen_summary_msgs[0]) <= int((12000 - 500 - 1000) * 1.0 * 0.85)
-
-
-# ---------------------------------------------------------------------------
-# trajectory.py
-# ---------------------------------------------------------------------------
 
 
 def test_trajectory_writer_and_pareto_summary(tmp_path: Path) -> None:
