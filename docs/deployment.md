@@ -17,9 +17,9 @@ Group GPU nodes by **deployed model / quantization version** so `--tailscale-tag
 ```json
 {
   "tagOwners": {
-    "tag:cw-test":           ["autogroup:admin"],
-    "tag:qwen4-35b-a3b-fp8": ["autogroup:admin"],
-    "tag:qwen4-35b-a3b-awq": ["autogroup:admin"]
+    "tag:cw-issuer":         ["autogroup:admin"],
+    "tag:qwen4-35b-a3b-fp8": ["autogroup:admin", "tag:cw-issuer"],
+    "tag:qwen4-35b-a3b-awq": ["autogroup:admin", "tag:cw-issuer"]
   },
   "grants": [
     // Personal devices (and optional home LAN subnet if your subnet router forwards LAN -> Tailscale
@@ -39,16 +39,18 @@ Group GPU nodes by **deployed model / quantization version** so `--tailscale-tag
       "users":  ["autogroup:nonroot", "root"]
     },
     // MUST be "accept" (NOT "check"): SshRemoteTransport uses -o BatchMode=yes for non-interactive plane="remote".
+    // Using "autogroup:tagged" covers every tagged GPU pool without editing ssh rules per new model.
     {
       "action": "accept",
       "src":    ["autogroup:member"],
-      "dst":    ["tag:cw-test", "tag:qwen4-35b-a3b-fp8", "tag:qwen4-35b-a3b-awq"],
+      "dst":    ["autogroup:tagged"],
       "users":  ["root", "autogroup:nonroot"]
     }
   ]
 }
 ```
 
+- **Why `tag:cw-issuer` + `autogroup:tagged`**: Tailscale requires an OAuth client secret's requested `--advertise-tags` to be owned by (or identical to) the tag bound on that OAuth credential—binding multiple peer tags directly on the credential causes HTTP 400 when requesting a single subset tag. Bind the OAuth client secret **only** to `tag:cw-issuer`, list `"tag:cw-issuer"` in each pool's `tagOwners`, and use `"dst": ["autogroup:tagged"]` in `ssh` so adding a new model pool requires only one line in `tagOwners` (never rotating `TS_AUTHKEY`).
 - **Subnet router note**: If you run a LAN subnet router (e.g. OpenWrt) that forwards `192.168.1.0/24 -> tailscale0` without outbound SNAT, include `"192.168.1.0/24"` in `grants[0].src`.
 - **Non-root Linux VMs**: Pass `--tailscale-user <user>` (or `COLAB_WORKER_TAILSCALE_USER`) on the local client when the remote VM runs under a non-root account.
 
@@ -58,7 +60,7 @@ Group GPU nodes by **deployed model / quantization version** so `--tailscale-tag
 
 | Format | Where to Generate | Expiry | Notes |
 | --- | --- | --- | --- |
-| **Permanent OAuth Client Secret** (`tskey-client-...`, **recommended**) | `Settings -> Trust credentials -> OAuth -> Scopes: Custom -> Keys -> Auth Keys: Write` + select allowed `tag:*` | **Never expires** (until revoked) | One secret serves all allowed tags. Pass `TS_TAGS=tag:<pool>` when running `server/tailscale_up.sh`; the script automatically appends `?ephemeral=true&preauthorized=true`. |
+| **Permanent OAuth Client Secret** (`tskey-client-...`, **recommended**) | `Settings -> Trust credentials -> OAuth -> Scopes: Custom -> Keys -> Auth Keys: Write` + select **only `tag:cw-issuer`** | **Never expires** (until revoked) | One secret issues any pool tag owned by `tag:cw-issuer`. Pass `TS_TAGS=tag:<pool>` when running `server/tailscale_up.sh`; the script automatically appends `?ephemeral=true&preauthorized=true`. |
 | **Reusable Ephemeral Auth Key** (`tskey-auth-...`) | `Settings -> Keys -> Generate auth key` (check **Reusable**, **Ephemeral**, **Pre-authorized**, **Tags**) | Max **90 days** | Tag is baked into the key; `TS_TAGS` is optional. |
 
 - **Ephemeral node lifecycle**: If a cloud container is killed abruptly without running `tailscale logout`, the node goes offline immediately (`Online=False`) and Tailscale automatically garbage-collects it after ~30–60 minutes. `discover_tailscale_peers()` filters strictly on `Online == True`, so offline entries never affect routing. Run `tailscale logout` before manual teardown to remove the entry immediately.
