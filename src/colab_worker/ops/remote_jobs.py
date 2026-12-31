@@ -1,7 +1,7 @@
-"""Provider-agnostic remote snapshot/nohup/pull-back job transport.
+"""Provider-agnostic remote snapshot/bundle/detach/pull-back job transport.
 
 Strictly Layer 1 (pure stdlib; zero imports from ``core/``, ``mechanisms/``,
-``interfaces/``, or ``colab-cli``).
+or ``interfaces/``).
 """
 
 from __future__ import annotations
@@ -11,17 +11,14 @@ import inspect
 import json
 import os
 import posixpath
-import re
 import shlex
 import shutil
 import subprocess
 import tarfile
 import tempfile
-import time
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Literal
 
 from colab_worker.ops.remote_entry import (
     _build_clean_git_env,
@@ -31,20 +28,18 @@ from colab_worker.ops.remote_entry import (
     validate_job_id,
 )
 
-DEFAULT_TOKEN_REFRESH_INTERVAL_S = 2400.0  # [VERIFIED] vs 60m proxy expiry
 DEFAULT_FORCE_EXCLUDES: frozenset[str] = frozenset(
     {".git", ".venv", ".scratch", "node_modules", "__pycache__", ".pytest_cache"}
 )
 
 RemoteLiveness = Literal["ALIVE", "DEAD", "UNKNOWN"]
+RemoteCancelResult = Literal["SIGNALED", "ALREADY_DEAD", "UNKNOWN"]
 
 __all__ = [
     "DEFAULT_FORCE_EXCLUDES",
-    "DEFAULT_TOKEN_REFRESH_INTERVAL_S",
-    "CallbackRemoteTransport",
+    "RemoteCancelResult",
     "RemoteJobRunner",
     "RemoteLiveness",
-    "RemoteTransport",
     "extract_archive_safely",
     "pack_workspace_snapshot",
 ]
@@ -60,6 +55,17 @@ def _parse_present_missing(rc: int, out: str) -> Literal["PRESENT", "MISSING", "
         return "PRESENT"
     if has_missing and not has_present:
         return "MISSING"
+    return "UNKNOWN"
+
+
+def _parse_cancel_result(rc: int, out: str) -> RemoteCancelResult:
+    if rc != 0:
+        return "UNKNOWN"
+    tokens = set(out.split()) & {"SIGNALED", "ALREADY_DEAD", "UNKNOWN"}
+    if tokens == {"SIGNALED"}:
+        return "SIGNALED"
+    if tokens == {"ALREADY_DEAD"}:
+        return "ALREADY_DEAD"
     return "UNKNOWN"
 
 
@@ -232,35 +238,16 @@ def pack_workspace_snapshot(
     }
 
 
-class RemoteTransport(Protocol):
-    """Minimal 3-callback provider-agnostic remote transport (zero ``colab-cli`` coupling)."""
-
-    def exec_remote(self, cmd: str) -> tuple[int, str, str] | Awaitable[tuple[int, str, str]]:
-        ...
-
-    def upload_file(self, local_path: Path, remote_path: str) -> None | Awaitable[None]:
-        ...
-
-    def download_file(self, remote_path: str, local_path: Path) -> None | Awaitable[None]:
-        ...
-
-
-@dataclass(frozen=True)
-class CallbackRemoteTransport:
-    """Simple adapter wrapping 3 plain callbacks into ``RemoteTransport``."""
-
-    exec_fn: Callable[[str], tuple[int, str, str] | Awaitable[tuple[int, str, str]]]
-    upload_fn: Callable[[Path, str], None | Awaitable[None]]
-    download_fn: Callable[[str, Path], None | Awaitable[None]]
-
-    def exec_remote(self, cmd: str) -> tuple[int, str, str] | Awaitable[tuple[int, str, str]]:
-        return self.exec_fn(cmd)
-
-    def upload_file(self, local_path: Path, remote_path: str) -> None | Awaitable[None]:
-        return self.upload_fn(local_path, remote_path)
-
-    def download_file(self, remote_path: str, local_path: Path) -> None | Awaitable[None]:
-        return self.download_fn(remote_path, local_path)
+def _pack_launch_bundle(
+    bundle_path: Path,
+    items: Sequence[tuple[Path, str]],
+) -> None:
+    """Pack uncompressed POSIX ``USTAR_FORMAT`` launch bundle (never containing ``.api_key``)."""
+    with tarfile.open(bundle_path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        for src_path, arcname in items:
+            if arcname == ".api_key":
+                raise ValueError("Refusing to include .api_key inside .bundle.tar.")
+            tf.add(src_path, arcname=arcname, recursive=False)
 
 
 async def _maybe_await(value: Any) -> Any:
@@ -270,65 +257,32 @@ async def _maybe_await(value: Any) -> Any:
 
 
 class RemoteJobRunner:
-    """Detached remote job launcher using pure data-file uploads and PID-file cancellation."""
+    """Stateless detached remote job launcher bound to ``SshRemoteTransport``."""
 
     def __init__(
         self,
-        transport: RemoteTransport,
+        transport: Any,
         *,
         remote_run_root: str = "/tmp/colab_worker_jobs",
-        token_refresh_interval_s: float = DEFAULT_TOKEN_REFRESH_INTERVAL_S,
-        refresh_token_fn: Callable[[], Any] | None = None,
+        remote_python: str = "python3",
         max_snapshot_bytes: int | None = None,
-        clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self.transport = transport
         self.remote_run_root = remote_run_root.rstrip("/") or "/"
-        self.token_refresh_interval_s = token_refresh_interval_s
-        self._refresh_token_fn = refresh_token_fn
+        cleaned_py = remote_python.strip() if isinstance(remote_python, str) else ""
+        if not cleaned_py:
+            raise ValueError(f"remote_python must be a non-empty string, got {remote_python!r}.")
+        self.remote_python = cleaned_py
         self.max_snapshot_bytes = max_snapshot_bytes
-        self._clock_fn = clock_fn or time.monotonic
-        self._last_refresh_at: float = self._clock_fn()
-        self._refresh_inflight: asyncio.Future[bool] | None = None
 
     def remote_job_dir(self, job_id: str) -> str:
         return posixpath.join(self.remote_run_root, validate_job_id(job_id))
-
-    async def maybe_refresh_token(self) -> bool:
-        if self._refresh_token_fn is None:
-            return False
-        if (self._clock_fn() - self._last_refresh_at) < self.token_refresh_interval_s:
-            return False
-        if self._refresh_inflight is not None:
-            await asyncio.shield(self._refresh_inflight)
-            return False
-        fut: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
-        self._refresh_inflight = fut
-        try:
-            await _maybe_await(self._refresh_token_fn())
-            self._last_refresh_at = self._clock_fn()
-            if self._refresh_inflight is fut:
-                self._refresh_inflight = None
-            if not fut.done():
-                fut.set_result(True)
-            return True
-        except BaseException as exc:
-            if self._refresh_inflight is fut:
-                self._refresh_inflight = None
-            if not fut.done():
-                if isinstance(exc, asyncio.CancelledError):
-                    fut.cancel()
-                else:
-                    fut.set_exception(exc)
-                    fut.exception()
-            raise
 
     async def _remote_path_state(
         self, remote_path: str, test_flag: str = "-e"
     ) -> Literal["PRESENT", "MISSING", "UNKNOWN"]:
         """Tri-state zero-``exit`` remote path probe (``PRESENT`` / ``MISSING`` / ``UNKNOWN``)."""
         try:
-            await self.maybe_refresh_token()
             q_path = shlex.quote(remote_path)
             rc, out, _ = await _maybe_await(
                 self.transport.exec_remote(
@@ -342,7 +296,6 @@ class RemoteJobRunner:
     async def remote_dir_exists(self, job_id: str) -> bool:
         q_git = shlex.quote(f"{self.remote_job_dir(job_id)}/workspace/.git")
         try:
-            await self.maybe_refresh_token()
             rc, out, _ = await _maybe_await(
                 self.transport.exec_remote(
                     f"if test ! -e {q_git}; then echo MISSING; "
@@ -372,15 +325,16 @@ class RemoteJobRunner:
         messages_path: str | Path | None = None,
         upload_snapshot: bool = True,
     ) -> str:
-        """Upload pure data files + ``remote_entry.py`` and launch via ``--detach`` ``READY`` protocol."""
-        await self.maybe_refresh_token()
+        """Upload ``.bundle.tar`` (plus optional ``.api_key`` last) and detach in 2 RPCs."""
         jdir = self.remote_job_dir(job_id)
         q_jdir = shlex.quote(jdir)
+        q_bundle = shlex.quote(f"{jdir}/.bundle.tar")
         q_entry = shlex.quote(f"{jdir}/remote_entry.py")
         q_pid = shlex.quote(f"{jdir}/job.pid")
         q_key = shlex.quote(f"{jdir}/.api_key")
         q_res = shlex.quote(f"{jdir}/result.json")
         q_pull = shlex.quote(f"{jdir}/artifacts_pull.tar.gz")
+        q_py = shlex.quote(self.remote_python)
 
         if upload_snapshot and target_root is None:
             raise ValueError("target_root is required when upload_snapshot=True.")
@@ -399,15 +353,26 @@ class RemoteJobRunner:
                 newline="\n",
             )
 
-            snap_file: Path | None = None
+            bundle_items: list[tuple[Path, str]] = [
+                (spec_file, "job_spec.json"),
+                (entry_source, "remote_entry.py"),
+            ]
+            if messages_path is not None and Path(messages_path).is_file():
+                bundle_items.append((Path(messages_path), "messages.json"))
+
             if upload_snapshot:
                 assert target_root is not None
                 snap_file = tmp_dir / "snapshot.tar.gz"
-                pack_workspace_snapshot(
+                await asyncio.to_thread(
+                    pack_workspace_snapshot,
                     target_root,
                     snap_file,
                     max_snapshot_bytes=self.max_snapshot_bytes,
                 )
+                bundle_items.append((snap_file, "snapshot.tar.gz"))
+
+            bundle_file = tmp_dir / ".bundle.tar"
+            await asyncio.to_thread(_pack_launch_bundle, bundle_file, bundle_items)
 
             key_file: Path | None = None
             if api_key:
@@ -419,37 +384,29 @@ class RemoteJobRunner:
                     except OSError:
                         pass
 
-            # Pack-before-mutate: touch remote directory only after local snapshot & files succeed.
-            setup_cmd = f"mkdir -p -m 700 {q_jdir} && chmod 700 {q_jdir}"
-            if not api_key:
-                setup_cmd = f"{setup_cmd} && rm -f {q_key}"
-            rc, _, err = await _maybe_await(self.transport.exec_remote(setup_cmd))
-            if rc != 0:
-                raise RuntimeError(f"Failed to create remote job dir {jdir}: {err}")
-
+            bundle_uploaded = False
             key_uploaded = False
             launch_started = False
             try:
-                await _maybe_await(self.transport.upload_file(spec_file, f"{jdir}/job_spec.json"))
-                await _maybe_await(self.transport.upload_file(entry_source, f"{jdir}/remote_entry.py"))
-
-                if messages_path is not None and Path(messages_path).is_file():
-                    await _maybe_await(
-                        self.transport.upload_file(Path(messages_path), f"{jdir}/messages.json")
-                    )
-
-                if snap_file is not None:
-                    await _maybe_await(
-                        self.transport.upload_file(snap_file, f"{jdir}/snapshot.tar.gz")
-                    )
+                bundle_uploaded = True
+                await _maybe_await(self.transport.upload_file(bundle_file, f"{jdir}/.bundle.tar"))
 
                 # Upload .api_key strictly LAST to minimize credential exposure on partial failure.
                 if key_file is not None:
                     key_uploaded = True
                     await _maybe_await(self.transport.upload_file(key_file, f"{jdir}/.api_key"))
 
-                # Fuse stale artifact cleanup and child-owned detached launch into one RPC.
-                launch_cmd = f"rm -f {q_res} {q_pull} {q_pid} && python3 {q_entry} --detach"
+                # Fuse chmod, optional keyless cleanup, extract + unconditional bundle removal, and detach.
+                parts = [f"chmod 700 {q_jdir}"]
+                if not api_key:
+                    parts.append(f"rm -f {q_key}")
+                parts.append(
+                    f'(rc=0; tar -xf {q_bundle} -C {q_jdir} || rc=$?; rm -f {q_bundle}; exit "$rc")'
+                )
+                parts.append(f"rm -f {q_res} {q_pull} {q_pid}")
+                parts.append(f"{q_py} {q_entry} --detach")
+                launch_cmd = " && ".join(parts)
+
                 launch_started = True
                 rc, _, err = await _maybe_await(self.transport.exec_remote(launch_cmd))
                 if rc != 0:
@@ -460,9 +417,16 @@ class RemoteJobRunner:
                         await asyncio.wait_for(self.cancel_job(job_id), timeout=5.0)
                     except Exception:
                         pass
-                elif key_uploaded:
+                elif bundle_uploaded or key_uploaded:
+                    rm_targets: list[str] = []
+                    if bundle_uploaded:
+                        rm_targets.append(q_bundle)
+                    if key_uploaded:
+                        rm_targets.append(q_key)
                     try:
-                        await _maybe_await(self.transport.exec_remote(f"rm -f {q_key}"))
+                        await _maybe_await(
+                            self.transport.exec_remote(f"rm -f {' '.join(rm_targets)}")
+                        )
                     except Exception:
                         pass
                 raise
@@ -522,7 +486,6 @@ class RemoteJobRunner:
     async def liveness(self, job_id: str) -> RemoteLiveness:
         """Return tri-state remote job liveness (``ALIVE`` / ``DEAD`` / ``UNKNOWN``)."""
         try:
-            await self.maybe_refresh_token()
             jdir = self.remote_job_dir(job_id)
             q_pid = shlex.quote(f"{jdir}/job.pid")
             probe_cmd = (
@@ -559,7 +522,6 @@ class RemoteJobRunner:
 
     async def pull_artifacts(self, job_id: str, local_job_dir: str | Path) -> list[str]:
         """Download and tar-slip-safely extract ``artifacts_pull.tar.gz`` into ``local_job_dir``."""
-        await self.maybe_refresh_token()
         jdir = self.remote_job_dir(job_id)
         local_dir = Path(local_job_dir)
         local_dir.mkdir(parents=True, exist_ok=True)
@@ -568,48 +530,41 @@ class RemoteJobRunner:
             await _maybe_await(
                 self.transport.download_file(f"{jdir}/artifacts_pull.tar.gz", archive)
             )
-            return extract_archive_safely(archive, local_dir)
+            return await asyncio.to_thread(extract_archive_safely, archive, local_dir)
 
-    async def cancel_job(self, job_id: str) -> bool:
-        """Cancel strictly via PID file process-group ``SIGTERM`` (never ``pkill -f``)."""
-        await self.maybe_refresh_token()
+    async def cancel_job(self, job_id: str) -> RemoteCancelResult:
+        """1-RPC tri-state cancellation via PID file process-group ``SIGTERM`` (never ``pkill``)."""
         jdir = self.remote_job_dir(job_id)
         q_pid = shlex.quote(f"{jdir}/job.pid")
         q_key = shlex.quote(f"{jdir}/.api_key")
-        try:
-            await _maybe_await(self.transport.exec_remote(f"rm -f {q_key}"))
-        except Exception:
-            pass
-        rc, out, _ = await _maybe_await(self.transport.exec_remote(f"cat {q_pid}"))
-        if rc != 0:
-            return False
-        raw_pid = out.strip()
-        if not re.fullmatch(r"[1-9][0-9]*", raw_pid):
-            return False
-        pid = int(raw_pid)
-        if pid <= 1:
-            return False
-        krc, _, _ = await _maybe_await(
-            self.transport.exec_remote(
-                f"kill -TERM -{pid} 2>/dev/null || kill -TERM {pid} 2>/dev/null"
-            )
+        cancel_cmd = (
+            f"rm -f {q_key}; "
+            f"if [ ! -f {q_pid} ]; then echo ALREADY_DEAD; else "
+            f"pid=$(tr -d '\\r' < {q_pid} 2>/dev/null); "
+            'pid=${pid#"${pid%%[![:space:]]*}"}; '
+            'pid=${pid%"${pid##*[![:space:]]}"}; '
+            'case "$pid" in '
+            "''|*[!0-9]*|0*|1) echo UNKNOWN ;; "
+            '*) if ! kill -0 "$pid" 2>/dev/null; then echo ALREADY_DEAD; '
+            'elif [ -r "/proc/$pid/stat" ]; then '
+            'stat_line=$(cat "/proc/$pid/stat" 2>/dev/null); '
+            'case "$stat_line" in '
+            "*') '*) rest=${stat_line##*) }; state=${rest%% *}; "
+            'if [ "$state" = "Z" ] || [ "$state" = "X" ]; then echo ALREADY_DEAD; '
+            'elif kill -TERM -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null; then echo SIGNALED; '
+            'elif ! kill -0 "$pid" 2>/dev/null; then echo ALREADY_DEAD; '
+            'else echo UNKNOWN; fi ;; '
+            '*) if kill -TERM -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null; then echo SIGNALED; '
+            'elif ! kill -0 "$pid" 2>/dev/null; then echo ALREADY_DEAD; '
+            'else echo UNKNOWN; fi ;; '
+            'esac; '
+            'elif kill -TERM -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null; then echo SIGNALED; '
+            'elif ! kill -0 "$pid" 2>/dev/null; then echo ALREADY_DEAD; '
+            'else echo UNKNOWN; fi ;; '
+            'esac; fi'
         )
-        return krc == 0
-
-    async def wait_and_pull(
-        self,
-        job_id: str,
-        local_job_dir: str | Path,
-        *,
-        poll_interval_s: float = 2.0,
-        timeout_s: float = 3600.0,
-    ) -> list[str]:
-        deadline = self._clock_fn() + timeout_s
-        while True:
-            state = await self.liveness(job_id)
-            if state == "DEAD":
-                break
-            if self._clock_fn() >= deadline:
-                raise TimeoutError(f"Remote job {job_id} exceeded wait timeout {timeout_s}s.")
-            await asyncio.sleep(poll_interval_s)
-        return await self.pull_artifacts(job_id, local_job_dir)
+        try:
+            rc, out, _ = await _maybe_await(self.transport.exec_remote(cancel_cmd))
+        except Exception:
+            return "UNKNOWN"
+        return _parse_cancel_result(rc, out)

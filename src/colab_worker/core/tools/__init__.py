@@ -5,7 +5,10 @@ from colab_worker.core.tools.builtins import (
     PathJail,
     ProcessTracker,
     ShellMode,
+    bind_process_tracker,
+    is_within_root,
     register_builtin_tools,
+    resolve_windows_bash,
 )
 from colab_worker.core.tools.mcp_bridge import MCPBridge, MCPServerConfig
 from colab_worker.core.tools.registry import (
@@ -30,5 +33,8 @@ __all__ = [
     "ToolLoadingMode",
     "ToolRegistry",
     "ToolSpec",
+    "bind_process_tracker",
+    "is_within_root",
     "register_builtin_tools",
+    "resolve_windows_bash",
 ]

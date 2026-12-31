@@ -11,8 +11,8 @@ import pytest
 from conftest import write_json
 
 from colab_worker.core.client import ClientConfig
-from colab_worker.core.worker import AdaptiveConcurrencyController, ConcurrencyPolicy, WorkerPolicy
-from colab_worker.mechanisms import JobRuntime
+from colab_worker.core.worker import WorkerPolicy
+from colab_worker.mechanisms import JobRuntime, MechanismOutcome, MechanismSpec
 from colab_worker.mechanisms import dispatch as dispatch_mod
 from colab_worker.mechanisms import jobs as jobs_mod
 from colab_worker.mechanisms.jobs import _atomic_write_json as _real_atomic_write_json
@@ -52,7 +52,9 @@ class FakeRemoteRunner:
         self.missing_result = False
         self.remote_liveness = "UNKNOWN"
         self.archive_state = "UNKNOWN"
+        self.cancel_result = "SIGNALED"
         self.last_spec: dict[str, Any] = {}
+        self.liveness_calls = 0
 
     def __getattribute__(self, name: str) -> Any:
         if name == "_remote_path_state" and not object.__getattribute__(self, "include_path_state"):
@@ -63,6 +65,7 @@ class FakeRemoteRunner:
         return f"/remote/{job_id}"
 
     async def liveness(self, _job_id: str) -> str:
+        self.liveness_calls += 1
         return self.remote_liveness
 
     async def _remote_path_state(self, _remote_path: str, _test_flag: str = "-f") -> str:
@@ -83,11 +86,11 @@ class FakeRemoteRunner:
             raise RuntimeError("resume boom")
         return f"/remote/{job_id}"
 
-    async def wait_and_pull(self, job_id: str, local_job_dir: Path) -> None:
+    async def pull_artifacts(self, job_id: str, local_job_dir: Path) -> list[str]:
         if self.fail_pull:
             raise RuntimeError("pull boom")
         if self.missing_result:
-            return
+            return []
         write_json(local_job_dir / "result.json", {
             "job_id": job_id, "attempt_id": self.last_spec.get("attempt_id"), "mechanism": "subagent",
             "plane": "remote", "workspace": "inherit", "status": "ok", "result": "remote-ok",
@@ -96,15 +99,16 @@ class FakeRemoteRunner:
             "patch_path": "artifacts/remote.patch", "changed_files": ["app.txt"], "base_commit": "abc123",
             "error_message": None,
         })
+        return ["result.json"]
 
-    async def cancel_job(self, _job_id: str) -> bool:
-        return True
+    async def cancel_job(self, _job_id: str) -> str:
+        return self.cancel_result
 
 
 class _StageFakeRunner:
     def __init__(self, run_root: Path) -> None:
         self.run_root = run_root
-        self.wait_hook: Any = None
+        self.pull_hook: Any = None
         self.pull_payload: dict[str, Any] | None = None
         self.pull_extra: dict[str, str] = {}
 
@@ -114,8 +118,8 @@ class _StageFakeRunner:
     async def liveness(self, _jid: str) -> str:
         return "DEAD"
 
-    async def cancel_job(self, _jid: str) -> bool:
-        return True
+    async def cancel_job(self, _jid: str) -> str:
+        return "ALREADY_DEAD"
 
     def _populate(self, stage_dir: Path) -> None:
         if self.pull_payload is not None:
@@ -125,14 +129,11 @@ class _StageFakeRunner:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(content, encoding="utf-8")
 
-    async def wait_and_pull(self, _jid: str, stage_dir: Path) -> None:
+    async def pull_artifacts(self, _jid: str, stage_dir: Path) -> list[str]:
         assert stage_dir.parent == self.run_root and stage_dir.name.startswith(".cw_pull_")
         self._populate(stage_dir)
-        if self.wait_hook is not None:
-            self.wait_hook()
-
-    async def pull_artifacts(self, _jid: str, stage_dir: Path) -> list[str]:
-        self._populate(stage_dir)
+        if self.pull_hook is not None:
+            self.pull_hook()
         return list(self.pull_extra)
 
 
@@ -153,8 +154,8 @@ class _RecordingRunner:
         self.launched_specs.append(dict(kwargs["job_spec"]))
         return f"/remote/{kwargs['job_id']}"
 
-    async def cancel_job(self, _job_id: str) -> None:
-        return None
+    async def cancel_job(self, _job_id: str) -> str:
+        return "SIGNALED"
 
 
 async def test_remote_launch_sync_resume_rollback_and_pull_guards(tmp_path: Path) -> None:
@@ -166,7 +167,6 @@ async def test_remote_launch_sync_resume_rollback_and_pull_guards(tmp_path: Path
     rt = JobRuntime(
         remote_runner=fake,  # type: ignore[arg-type]
         default_run_root_path=run_root,
-        include_batch_search_alias=True,
         compress_requests=True,
     )
 
@@ -178,10 +178,16 @@ async def test_remote_launch_sync_resume_rollback_and_pull_guards(tmp_path: Path
 
     fake.fail_launch = False
     hr = await rt.submit("hi", "p-test", repo, plane="remote", run_root=run_root)
-    assert fake.last_spec["compress_requests"] is True and fake.last_spec["include_batch_search_alias"] is True
-    assert rt.status(hr.job_id, run_root=run_root)["remote_job_dir"] == f"/remote/{hr.job_id}"
+    # Remote loopback defaults force compress_requests=False & loopback base_url & no default api_key.
+    assert fake.last_spec["compress_requests"] is False
+    assert fake.last_spec["base_url"] == "http://127.0.0.1:8000/v1"
+    assert fake.last_spec["api_key"] is None
+    st_hr = rt.status(hr.job_id, run_root=run_root)
+    assert st_hr["remote_job_dir"] == f"/remote/{hr.job_id}"
+    assert st_hr["base_url"] is None
 
-    assert (await rt.wait(hr.job_id, run_root=run_root))["plane"] == "remote"
+    fake.remote_liveness = "DEAD"
+    assert (await rt.wait(hr.job_id, run_root=run_root, poll_interval_s=0.01))["plane"] == "remote"
     mr = rt.status(hr.job_id, run_root=run_root)
     assert mr["state"] == "ok" and mr["current_turn"] == 4 and mr["tokens"]["prompt_tokens"] == 111
     assert mr["patch_path"] == "artifacts/remote.patch" and mr["target_root"] == str(repo.resolve())
@@ -194,20 +200,27 @@ async def test_remote_launch_sync_resume_rollback_and_pull_guards(tmp_path: Path
     mr_after = rt.status(hr.job_id, run_root=run_root)
     assert mr_after["state"] == "ok" and mr_after["resume_count"] == 0
 
+    # 4-state sync_status contract: ALIVE/UNKNOWN/transient-DEAD leave running without raising;
+    # DEAD + MISSING commits terminal error.
     hr2 = await rt.submit("hi2", "p-test", repo, plane="remote", run_root=run_root)
     fake.fail_pull = True
-    for r_live, a_state, expected in (("UNKNOWN", "UNKNOWN", "running"), ("DEAD", "PRESENT", "running"), ("DEAD", "MISSING", "error")):
+    for r_live, a_state, expected in (
+        ("ALIVE", "UNKNOWN", "running"),
+        ("UNKNOWN", "UNKNOWN", "running"),
+        ("DEAD", "PRESENT", "running"),
+        ("DEAD", "MISSING", "error"),
+    ):
         fake.remote_liveness, fake.archive_state = r_live, a_state
-        with pytest.raises(RuntimeError, match="pull boom"):
-            await rt.wait(hr2.job_id, run_root=run_root)
-        assert rt.status(hr2.job_id, run_root=run_root)["state"] == expected
+        synced = await rt.sync_status(hr2.job_id, run_root=run_root)
+        assert synced["state"] == expected
     assert rt.result(hr2.job_id, run_root=run_root)["status"] == "error"
 
     hr3 = await rt.submit("hi3", "p-test", repo, plane="remote", run_root=run_root)
     fake.fail_pull = False
     fake.missing_result = True
-    with pytest.raises(RuntimeError, match="without result.json"):
-        await rt.wait(hr3.job_id, run_root=run_root)
+    fake.remote_liveness = "DEAD"
+    res3 = await rt.wait(hr3.job_id, run_root=run_root, poll_interval_s=0.01)
+    assert res3["status"] == "error" and res3["error_kind"] == "missing_result"
     assert rt.status(hr3.job_id, run_root=run_root)["state"] == "error"
 
 
@@ -221,34 +234,36 @@ async def test_remote_probe_without_path_state_fallback(tmp_path: Path) -> None:
     hn = await rt.submit("hi-np", "p-test", repo, plane="remote", run_root=run_root)
     fake.fail_pull = True
     fake.remote_liveness = "DEAD"
-    with pytest.raises(RuntimeError, match="pull boom"):
-        await rt.wait(hn.job_id, run_root=run_root)
-    assert rt.status(hn.job_id, run_root=run_root)["state"] == "running"
+    synced = await rt.sync_status(hn.job_id, run_root=run_root)
+    assert synced["state"] == "running"
 
 
-async def test_remote_cancel_barriers_and_stale_result_guards(
+async def test_remote_cancel_barriers_fast_exit_and_stale_result_guards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(jobs_mod, "_REMOTE_CANCEL_GRACE_S", 0.05)
+    monkeypatch.setattr(jobs_mod, "_REMOTE_CANCEL_GRACE_S", 10.0)
     monkeypatch.setattr(jobs_mod, "_REMOTE_CANCEL_POLL_S", 0.01)
     run_root = tmp_path / "runs"
 
     class _CancelRemote:
         def __init__(self) -> None:
             self.state = "DEAD"
+            self.cancel_result = "SIGNALED"
             self.pull_result: dict[str, Any] | None = None
+            self.liveness_calls = 0
 
         def remote_job_dir(self, job_id: str) -> str:
             return f"/r/{job_id}"
 
         async def liveness(self, _job_id: str) -> str:
+            self.liveness_calls += 1
             return self.state
 
         async def _remote_path_state(self, _p: str, _f: str = "-f") -> str:
             return "MISSING"
 
-        async def cancel_job(self, _job_id: str) -> bool:
-            return False
+        async def cancel_job(self, _job_id: str) -> str:
+            return self.cancel_result
 
         async def pull_artifacts(self, _job_id: str, local_dir: Path) -> list[str]:
             if self.pull_result is not None:
@@ -259,17 +274,32 @@ async def test_remote_cancel_barriers_and_stale_result_guards(
     rt = JobRuntime(remote_runner=rem, default_run_root_path=run_root)  # type: ignore[arg-type]
 
     write_json(run_root / "no_rem" / "meta.json", _remote_meta("no_rem", attempt_id="a0"))
-    with pytest.raises(RuntimeError, match="remote_runner is not configured"):
+    with pytest.raises(ValueError, match="ssh_target or remote_runner"):
         await JobRuntime(default_run_root_path=run_root).cancel("no_rem", run_root=run_root)
 
+    # UNKNOWN cancel_job performs at most 1 retry (never blocking 10s/25s grace)
+    rc_unk_d = run_root / "rc_unk"
+    write_json(rc_unk_d / "meta.json", _remote_meta("rc_unk", attempt_id="a0u"))
+    rem.cancel_result = "UNKNOWN"
+    rem.state = "UNKNOWN"
+    rem.liveness_calls = 0
+    with pytest.raises(RuntimeError, match="could not be confirmed terminated"):
+        await rt.cancel("rc_unk", run_root=run_root)
+    assert rem.liveness_calls == 2
+
+    # ALREADY_DEAD short-circuits liveness polling entirely
+    rc_dead_d = run_root / "rc_dead"
+    write_json(rc_dead_d / "meta.json", _remote_meta("rc_dead", attempt_id="a0d"))
+    rem.cancel_result = "ALREADY_DEAD"
+    rem.state = "ALIVE"  # ignored because ALREADY_DEAD short-circuits
+    rem.liveness_calls = 0
+    assert (await rt.cancel("rc_dead", run_root=run_root))["state"] == "cancelled"
+    assert rem.liveness_calls == 0
+
+    # SIGNALED waits until DEAD then pulls real terminal result
     rc_alive_d = run_root / "rc_alive"
     write_json(rc_alive_d / "meta.json", _remote_meta("rc_alive", attempt_id="a1"))
-    for stuck in ("ALIVE", "UNKNOWN"):
-        rem.state = stuck
-        with pytest.raises(RuntimeError, match="could not be confirmed terminated"):
-            await rt.cancel("rc_alive", run_root=run_root)
-        assert rt.status("rc_alive", run_root=run_root)["state"] == "running"
-
+    rem.cancel_result = "SIGNALED"
     rem.state = "DEAD"
     (rc_alive_d / "artifacts").mkdir(parents=True)
     stale_patch = rc_alive_d / "artifacts" / "remote.patch"
@@ -297,7 +327,7 @@ async def test_remote_wait_requires_runner_unless_terminal(tmp_path: Path) -> No
     rt = JobRuntime(default_run_root_path=rem_root)
     rj_dir = rem_root / "remrun"
     write_json(rj_dir / "meta.json", _remote_meta("remrun", attempt_id="r1"))
-    with pytest.raises(RuntimeError, match="remote_runner is not configured"):
+    with pytest.raises(ValueError, match="ssh_target or remote_runner"):
         await rt.wait("remrun")
     write_json(rj_dir / "meta.json", _remote_meta("remrun", attempt_id="r1", state="ok"))
     write_json(rj_dir / "result.json", {"job_id": "remrun", "attempt_id": "r1", "status": "ok"})
@@ -324,11 +354,13 @@ async def test_remote_launch_rollback_unlink_order_and_corrupt_result(
         async def liveness(self, _job_id: str) -> str:
             return "DEAD"
 
-        async def cancel_job(self, job_id: str) -> None:
+        async def cancel_job(self, job_id: str) -> str:
             cancelled_ids.append(job_id)
+            return "SIGNALED"
 
-        async def wait_and_pull(self, _job_id: str, job_dir: Path) -> None:
+        async def pull_artifacts(self, _job_id: str, job_dir: Path) -> list[str]:
             (job_dir / "result.json").write_text("{corrupt", encoding="utf-8")
+            return ["result.json"]
 
         def remote_job_dir(self, job_id: str) -> str:
             return f"/remote/{job_id}"
@@ -367,8 +399,8 @@ async def test_remote_launch_rollback_unlink_order_and_corrupt_result(
         await rt.resume("rem_res_rb", "again2", run_root=run_root)
     assert write_order == ["meta_before_unlink"] and not (rem_dir / "result.json").exists()
 
-    with pytest.raises(RuntimeError, match="Corrupt result.json"):
-        await rt.wait("rem_res_rb", run_root=run_root)
+    res_corrupt = await rt.wait("rem_res_rb", run_root=run_root, poll_interval_s=0.01)
+    assert res_corrupt["status"] == "error" and res_corrupt["error_kind"] == "corrupt_result"
     assert rt.status("rem_res_rb", run_root=run_root)["state"] == "error"
 
 
@@ -430,7 +462,7 @@ async def test_remote_worktree_rejected_and_single_liveness_probe(tmp_path: Path
     assert liveness_calls == 1
 
 
-async def test_remote_resume_transition_lock_blocks_concurrent_ops(tmp_path: Path) -> None:
+async def test_remote_resume_transition_lock_blocks_concurrent_ops_and_drains_sync(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     tr_root = tmp_path / "trans_runs"
@@ -446,8 +478,8 @@ async def test_remote_resume_transition_lock_blocks_concurrent_ops(tmp_path: Pat
             await gate.wait()
             return "/remote/j"
 
-        async def cancel_job(self, _jid: str) -> None:
-            pass
+        async def cancel_job(self, _jid: str) -> str:
+            return "ALREADY_DEAD"
 
     rt_a = JobRuntime(default_run_root_path=tr_root, remote_runner=_SlowRunner())  # type: ignore[arg-type]
     rt_b = JobRuntime(default_run_root_path=tr_root, remote_runner=_SlowRunner())  # type: ignore[arg-type]
@@ -459,11 +491,48 @@ async def test_remote_resume_transition_lock_blocks_concurrent_ops(tmp_path: Pat
         with pytest.raises(RuntimeError, match="transitioning"):
             rt_b.cleanup("trjob1")
         with pytest.raises(RuntimeError, match="transitioning"):
+            await rt_b.acleanup("trjob1")
+        with pytest.raises(RuntimeError, match="transitioning"):
             await rt_b.cancel("trjob1")
+        # sync_status returns meta immediately (zero network) while transitioning
+        assert (await rt_b.sync_status("trjob1"))["state"] == "ok"
     finally:
         gate.set()
     await resume_task
     assert jobs_mod._job_key(tr_dir) not in jobs_mod._TRANSITIONING_JOBS
+
+    # Single-flight coalescing between concurrent sync_status & wait, plus resume/cancel draining
+    sync_entered, sync_gate = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    class _SyncRunner:
+        def remote_job_dir(self, jid: str) -> str:
+            return f"/remote/{jid}"
+
+        async def liveness(self, _jid: str) -> str:
+            nonlocal calls
+            calls += 1
+            sync_entered.set()
+            await sync_gate.wait()
+            return "DEAD"
+
+        async def pull_artifacts(self, jid: str, stage_dir: Path) -> list[str]:
+            write_json(stage_dir / "result.json", {"job_id": jid, "attempt_id": "s1", "status": "ok"})
+            return ["result.json"]
+
+    sf_dir = tr_root / "sfjob1"
+    write_json(sf_dir / "meta.json", _remote_meta("sfjob1", repo, attempt_id="s1", state="running"))
+    rt_sf = JobRuntime(default_run_root_path=tr_root, remote_runner=_SyncRunner())  # type: ignore[arg-type]
+
+    t1 = asyncio.create_task(rt_sf.sync_status("sfjob1"))
+    await sync_entered.wait()
+    t2 = asyncio.create_task(rt_sf.sync_status("sfjob1"))
+    t_cancel = asyncio.create_task(rt_sf.cancel("sfjob1"))
+    await asyncio.sleep(0.02)
+    sync_gate.set()
+    m1, m2, mc = await asyncio.gather(t1, t2, t_cancel)
+    assert calls == 1
+    assert m1["state"] == "ok" and m2["state"] == "ok" and mc["state"] == "ok"
 
 
 async def test_remote_cas_pull_and_rescue_guards(tmp_path: Path) -> None:
@@ -478,21 +547,22 @@ async def test_remote_cas_pull_and_rescue_guards(tmp_path: Path) -> None:
     write_json(d1 / "meta.json", _remote_meta("cas_flip", attempt_id="old1"))
     runner.pull_payload = {"job_id": "cas_flip", "attempt_id": "old1", "status": "ok"}
     runner.pull_extra = {"messages.json": '[{"role":"user","content":"stale"}]'}
-    runner.wait_hook = lambda: write_json(d1 / "meta.json", _remote_meta("cas_flip", attempt_id="new2"))
-    with pytest.raises(RuntimeError, match="Stale result.json"):
-        await rt.wait("cas_flip", run_root=run_root)
+    runner.pull_hook = lambda: write_json(d1 / "meta.json", _remote_meta("cas_flip", attempt_id="new2"))
+    # Stale flip leaves new attempt untouched without committing old files.
+    synced = await rt.sync_status("cas_flip", run_root=run_root)
+    assert synced["attempt_id"] == "new2"
     assert not (d1 / "result.json").exists() and not (d1 / "messages.json").exists()
 
-    runner.wait_hook = None
+    runner.pull_hook = None
     for jid, att_id, payload, match_re, err_kind in (
         ("cas_stale_res", "cur1", {"job_id": "cas_stale_res", "attempt_id": "other0", "status": "ok"}, "Stale result.json", "stale_result"),
         ("cas_nonterm", "nt1", {"job_id": "cas_nonterm", "attempt_id": "nt1", "status": "running"}, "non-terminal", "non_terminal_result"),
     ):
         write_json(run_root / jid / "meta.json", _remote_meta(jid, attempt_id=att_id))
         runner.pull_payload = payload
-        with pytest.raises(RuntimeError, match=match_re):
-            await rt.wait(jid, run_root=run_root)
-        assert rt.result(jid, run_root=run_root)["error_kind"] == err_kind
+        res_bad = await rt.wait(jid, run_root=run_root, poll_interval_s=0.01)
+        assert res_bad["status"] == "error" and res_bad["error_kind"] == err_kind
+        assert match_re in str(res_bad["error_message"])
 
     d4 = run_root / "cas_rescue_ok"
     write_json(d4 / "meta.json", _remote_meta("cas_rescue_ok", attempt_id="rk1"))
@@ -527,19 +597,33 @@ async def test_remote_cas_pull_and_rescue_guards(tmp_path: Path) -> None:
     assert m7["error"] is None and m7["active_tool"] is None and m7["state"] == "running"
 
 
-def test_remote_spec_policy_and_api_key_forwarding(tmp_path: Path) -> None:
-    prof_env = tmp_path / "prof.env"
-    prof_env.write_text("KV_PAUSE_THRESHOLD=0.86\nMAX_ADMIT_PER_WINDOW=3\n", encoding="utf-8", newline="\n")
+def test_remote_spec_loopback_defaults_and_explicit_key_forwarding(tmp_path: Path) -> None:
     base_meta = {"job_id": "rempol1", "attempt_id": "p1", "mechanism": "subagent", "preset": "p", "permission_mode": "read_only", "role": "worker", "payload": {}}
-    assert JobRuntime(profile_env=prof_env)._build_remote_spec(base_meta)["concurrency_policy"] == {
-        "kv_pause_threshold": 0.86, "max_admit_per_window": 3,
-    }
-    inj_ctrl = AdaptiveConcurrencyController("http://127.0.0.1:9999/v1", policy=ConcurrencyPolicy(max_concurrency=7))
-    assert JobRuntime(profile_env=prof_env, controller=inj_ctrl)._build_remote_spec(base_meta)["concurrency_policy"] == {"max_concurrency": 7}
-    assert "concurrency_policy" not in JobRuntime()._build_remote_spec(base_meta)
+    pol_key = WorkerPolicy(client_config=ClientConfig(base_url="http://x/v1", api_key="pol-secret", compress_requests=True))
 
-    pol_key = WorkerPolicy(client_config=ClientConfig(base_url="http://x/v1", api_key="pol-secret"))
-    assert JobRuntime(default_run_root_path=tmp_path / "runs", worker_policy=pol_key)._build_remote_spec(base_meta)["api_key"] == "pol-secret"
+    # Default loopback: never leaks client base_url, api_key, or compress_requests=True
+    rt_default = JobRuntime(
+        base_url="http://client-only.local/v1",
+        api_key="client-secret",
+        compress_requests=True,
+        default_run_root_path=tmp_path / "runs",
+        worker_policy=pol_key,
+    )
+    spec_def = rt_default._build_remote_spec({**base_meta, "worker_policy": pol_key.to_remote_dict()})
+    assert spec_def["base_url"] == "http://127.0.0.1:8000/v1"
+    assert spec_def["api_key"] is None
+    assert spec_def["compress_requests"] is False
+    assert "client_config" not in spec_def.get("worker_policy", {})
+
+    # Explicit remote_base_url forwards effective api_key
+    rt_exp = JobRuntime(
+        remote_base_url="http://internal-vllm:9000/v1",
+        default_run_root_path=tmp_path / "runs",
+        worker_policy=pol_key,
+    )
+    spec_exp = rt_exp._build_remote_spec(base_meta)
+    assert spec_exp["base_url"] == "http://internal-vllm:9000/v1"
+    assert spec_exp["api_key"] == "pol-secret"
 
 
 async def test_remote_ssot_meta_and_local_prepare_overrides(tmp_path: Path) -> None:
@@ -553,7 +637,7 @@ async def test_remote_ssot_meta_and_local_prepare_overrides(tmp_path: Path) -> N
     pol = WorkerPolicy(max_turns=17, client_config=ClientConfig(base_url="http://secret.local/v1", api_key="sk-local-secret", compress_requests=True))
     rt = JobRuntime(
         base_url="http://mock-ssot.local/v1", default_run_root_path=run_root,
-        remote_runner=runner, worker_policy=pol, load_project_instructions=False, include_batch_search_alias=True,  # type: ignore[arg-type]
+        remote_runner=runner, worker_policy=pol, load_project_instructions=False,  # type: ignore[arg-type]
     )
 
     with pytest.raises(ValueError, match="outside target_root"):
@@ -562,22 +646,25 @@ async def test_remote_ssot_meta_and_local_prepare_overrides(tmp_path: Path) -> N
 
     handle = await rt.start("subagent", payload={"prompt": "hi"}, preset="p", target_root=target, plane="remote", allowed_roots=[inner])
     meta = json.loads((handle.run_dir / "meta.json").read_text(encoding="utf-8"))
-    assert meta["load_project_instructions"] is False and meta["compress_requests"] is True and meta["include_batch_search_alias"] is True
+    assert meta["base_url"] is None
+    assert meta["load_project_instructions"] is False and meta["compress_requests"] is True
     assert meta["worker_policy"] == {"max_turns": 17, "client_config": {"compress_requests": True}}
     assert "api_key" not in meta["worker_policy"].get("client_config", {})
-    assert runner.launched_specs[0]["worker_policy"] == meta["worker_policy"]
+    assert runner.launched_specs[0]["worker_policy"] == {"max_turns": 17}
     assert runner.launched_specs[0]["load_project_instructions"] is False
-    assert runner.launched_specs[0]["compress_requests"] is True
-    assert runner.launched_specs[0]["include_batch_search_alias"] is True
+    assert runner.launched_specs[0]["compress_requests"] is False
 
     meta.update(worker_policy={"max_turns": 23}, load_project_instructions=True, compress_requests=False)
     prep = rt._prepare_local_runtime(
         spec=rt._get_mechanism("subagent"), job_id=handle.job_id, job_dir=handle.run_dir, meta=meta,
         initial_messages=None, base_turn_offset=0,
         base_tokens_offset={"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0},
+        effective_base_url="http://user:pw@[::1]:8123/v1",
     )
     assert prep.worker_policy.max_turns == 23 and prep.ctx.hooks.load_project_instructions is True
     assert prep.worker_policy.client_config is not None and prep.worker_policy.client_config.compress_requests is False
+    assert prep.ctx.base_url == "http://user:pw@[::1]:8123/v1"
+    assert prep.origin == "http://[::1]:8123"
     assert prep.ctx.api_key == "sk-local-secret"
 
 
@@ -589,7 +676,7 @@ async def test_remote_workflow_inlining_and_spec_overrides(tmp_path: Path) -> No
     pol = WorkerPolicy(max_turns=17, client_config=ClientConfig(base_url="http://secret.local/v1", api_key="sk-local-secret", compress_requests=True))
     rt = JobRuntime(
         base_url="http://mock-ssot.local/v1", default_run_root_path=run_root,
-        remote_runner=runner, worker_policy=pol, load_project_instructions=False, include_batch_search_alias=True,  # type: ignore[arg-type]
+        remote_runner=runner, worker_policy=pol, load_project_instructions=False,  # type: ignore[arg-type]
     )
 
     wf_file = target / "wf.py"
@@ -630,7 +717,9 @@ async def test_remote_workflow_inlining_and_spec_overrides(tmp_path: Path) -> No
     assert captured_meta[1] == {"hooks_lpi": True, "max_turns": 7, "api_key": "sk-local-secret"}
 
 
-async def test_remote_resume_preserves_ssot_meta_and_allowed_roots(tmp_path: Path) -> None:
+async def test_remote_resume_preserves_ssot_meta_python_root_and_aclose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     target = tmp_path / "proj"
     inner = target / "sub"
     outside = tmp_path / "outside"
@@ -641,19 +730,66 @@ async def test_remote_resume_preserves_ssot_meta_and_allowed_roots(tmp_path: Pat
     res_meta = _remote_meta(
         "resjob01", target, attempt_id="att1", resumable=True, allowed_roots=[str(inner)], state="ok",
         current_turn=1, tokens={"prompt_tokens": 1, "completion_tokens": 1, "reasoning_tokens": 0}, resume_count=0,
-        compress_requests=True, include_batch_search_alias=True, load_project_instructions=False,
+        compress_requests=True, load_project_instructions=False,
+        remote_ssh_target="root@100.64.0.9",
+        remote_python="/opt/custom/python",
+        remote_job_dir="/custom_root/resjob01",
         worker_policy={"max_turns": 19}, payload={"prompt": "p1"},
     )
     write_json(res_dir / "meta.json", res_meta)
     write_json(res_dir / "messages.json", [{"role": "user", "content": "hi"}])
+
+    factory_calls: list[tuple[str, str, str]] = []
     runner = _RecordingRunner()
-    fresh_rt = JobRuntime(base_url="http://mock-ssot.local/v1", default_run_root_path=run_root, remote_runner=runner)  # type: ignore[arg-type]
+
+    def _factory(ssh_t: str, rroot: str, rpy: str) -> Any:
+        factory_calls.append((ssh_t, rroot, rpy))
+        return runner
+
+    fresh_rt = JobRuntime(
+        default_run_root_path=run_root,
+        remote_runner_factory=_factory,
+    )
     await fresh_rt.resume("resjob01", "p2", run_root=run_root)
+    # Recovers custom remote_run_root from meta["remote_job_dir"] and persisted remote_python!
+    assert factory_calls == [("root@100.64.0.9", "/custom_root", "/opt/custom/python")]
     assert runner.launched_specs[0]["worker_policy"] == {"max_turns": 19}
-    assert runner.launched_specs[0]["compress_requests"] is True
-    assert runner.launched_specs[0]["include_batch_search_alias"] is True
+    assert runner.launched_specs[0]["compress_requests"] is False
     assert runner.launched_specs[0]["load_project_instructions"] is False
 
     write_json(res_dir / "meta.json", {**res_meta, "state": "ok", "allowed_roots": [str(outside)]})
     with pytest.raises(ValueError, match="outside target_root"):
         await fresh_rt.resume("resjob01", "p3", run_root=run_root)
+
+    # Single-key _ssh_transports cache & 3-step owner-scoped aclose()
+    closed_transports: list[str] = []
+
+    class _FakeTransport:
+        def __init__(self, target_host: str) -> None:
+            self.target_host = target_host
+
+        async def aclose(self) -> None:
+            closed_transports.append(self.target_host)
+
+    monkeypatch.setattr(jobs_mod, "SshRemoteTransport", _FakeTransport)
+    rt_own = JobRuntime(base_url="http://127.0.0.1:8190/v1", default_run_root_path=run_root)
+    rt_other = JobRuntime(base_url="http://127.0.0.1:8190/v1", default_run_root_path=run_root)
+    r1 = rt_own._get_remote_runner(ssh_target="root@100.64.0.1", remote_run_root="/a", remote_python="py1")
+    r2 = rt_own._get_remote_runner(ssh_target="root@100.64.0.1", remote_run_root="/b", remote_python="py2")
+    assert r1.transport is r2.transport
+    assert list(rt_own._ssh_transports) == ["root@100.64.0.1"]
+
+    gate_own, gate_other = asyncio.Event(), asyncio.Event()
+    for rt_inst, gate in ((rt_own, gate_own), (rt_other, gate_other)):
+        rt_inst.register_mechanism(
+            MechanismSpec(name="hold", resumable=False, runner=lambda _c, g=gate: g.wait())  # type: ignore[arg-type]
+        )
+    h_own = await rt_own.start("hold", payload={}, preset="p", target_root=target)
+    h_other = await rt_other.start("hold", payload={}, preset="p", target_root=target)
+    await rt_own.aclose()
+    assert closed_transports == ["root@100.64.0.1"]
+    assert rt_own._ssh_transports == {}
+    assert not rt_own.has_active_task(h_own.job_id)
+    assert rt_other.has_active_task(h_other.job_id)
+    await rt_other.cancel(h_other.job_id)
+    await rt_other.aclose()

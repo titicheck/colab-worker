@@ -20,7 +20,7 @@ from conftest import chat_resp, init_git_repo, models_resp, read_jsonl, run_asyn
 from colab_worker.core.client import ClientConfig, InferenceClient, PresetSpec, ProfileRegistry
 from colab_worker.core.tools import ProcessTracker
 from colab_worker.core.trajectory import TrajectoryWriter, TurnMetrics, WorkerSummary
-from colab_worker.core.worker import AdaptiveConcurrencyController, WorkerPolicy, WorkerResult
+from colab_worker.core.worker import WorkerPolicy, WorkerResult
 from colab_worker.mechanisms import JobContext, JobRuntime, MechanismOutcome, MechanismSpec, is_pid_alive
 from colab_worker.mechanisms import jobs as jobs_mod
 from colab_worker.mechanisms.jobs import (
@@ -49,8 +49,11 @@ def test_job_runtime_surface_is_pid_alive_and_config_helpers(
     assert list(inspect.signature(JobRuntime.submit).parameters) == [
         "self", "prompt", "preset", "target_root", "permission_mode",
         "workspace", "run_root", "plane", "role", "allowed_roots",
+        "base_url", "ssh_target", "service_tag", "remote_python",
     ]
     assert "concurrency_policy" not in inspect.signature(JobRuntime.__init__).parameters
+    assert "profile_env" not in inspect.signature(JobRuntime.__init__).parameters
+    assert "controller" not in inspect.signature(JobRuntime.__init__).parameters
     assert is_pid_alive(os.getpid()) is True
     for bad_pid in (-1, 0, 99999999, True, False, None, 0xFFFFFFFF + 1):
         assert is_pid_alive(bad_pid) is False
@@ -66,25 +69,10 @@ def test_job_runtime_surface_is_pid_alive_and_config_helpers(
         d.mkdir(parents=True)
     assert _filter_main_repo_from_allowed_roots(wt, repo, repo, [repo / "sub", tmp_path / "parent", tmp_path, other]) == [str(wt), str(other)]
 
-    with pytest.raises(FileNotFoundError):
-        JobRuntime(profile_env=tmp_path / "missing.env", default_run_root_path=tmp_path / "runs")._build_controller()
-    with monkeypatch.context() as mp:
-        mp.delenv("COLAB_WORKER_PROFILE_ENV", raising=False)
-        assert JobRuntime(base_url="http://127.0.0.1:8190/v1", profile_env="   ").profile_env is None
-        env_file = tmp_path / "fallback.env"
-        mp.setenv("COLAB_WORKER_PROFILE_ENV", str(env_file))
-        assert JobRuntime(base_url="http://127.0.0.1:8190/v1", profile_env="   ").profile_env == env_file
-        mp.setenv("COLAB_WORKER_BATCH_SEARCH_ALIAS", "true")
-        rt_alias = JobRuntime(default_run_root_path=tmp_path / "runs")
-        assert rt_alias._resolve_batch_search_alias() is True
-        assert rt_alias._resolve_batch_search_alias({"include_batch_search_alias": False}) is False
-        assert JobRuntime(include_batch_search_alias=False, default_run_root_path=tmp_path / "runs")._resolve_batch_search_alias() is False
-        mp.delenv("COLAB_WORKER_BATCH_SEARCH_ALIAS", raising=False)
-        assert rt_alias._resolve_batch_search_alias() is False
-
     url = "http://mock-jr.local/v1"
     pol = WorkerPolicy(client_config=ClientConfig(base_url=url, api_key="tok-jr"))
-    assert JobRuntime(default_run_root_path=tmp_path / "jobs_cfg", base_url=url, api_key="EMPTY", worker_policy=pol)._build_controller()._api_key == "tok-jr"
+    rt_jr = JobRuntime(default_run_root_path=tmp_path / "jobs_cfg", base_url=url, api_key="EMPTY", worker_policy=pol)
+    assert rt_jr.base_url == url
 
 
 async def test_local_worktree_self_commit_resume_and_dead_pid(tmp_path: Path) -> None:
@@ -112,9 +100,8 @@ async def test_local_worktree_self_commit_resume_and_dead_pid(tmp_path: Path) ->
             )
         return chat_resp("committed", prompt_tokens=50, completion_tokens=5, reasoning_tokens=2)
 
-    ctrl = AdaptiveConcurrencyController("http://127.0.0.1:8782/v1", transport=httpx.MockTransport(handler))
     async with InferenceClient(ClientConfig(base_url="http://127.0.0.1:8782/v1", stream=False), registry=_make_reg(), transport=httpx.MockTransport(handler)) as client:
-        rt = JobRuntime(base_url="http://127.0.0.1:8782/v1", client=client, controller=ctrl, default_run_root_path=run_root, shell_mode="bash" if os.name == "nt" else "auto")
+        rt = JobRuntime(base_url="http://127.0.0.1:8782/v1", client=client, default_run_root_path=run_root, shell_mode="bash" if os.name == "nt" else "auto")
 
         async def dummy_runner(ctx: JobContext) -> MechanismOutcome:
             return MechanismOutcome(status="ok", result={"echo": ctx.payload["x"]}, text="dummy")
@@ -171,7 +158,7 @@ async def test_local_commit_barrier_timeout_and_cancel(
         await gate.wait()
         return MechanismOutcome(status="ok", result="slow-done", text="slow-done")
 
-    rt = JobRuntime(default_run_root_path=run_root)
+    rt = JobRuntime(base_url="http://127.0.0.1:8190/v1", default_run_root_path=run_root)
     rt.register_mechanism(MechanismSpec(name="slow", resumable=False, runner=slow_dummy))
     h = await rt.start("slow", payload={}, preset="p-test", target_root=repo, run_root=run_root)
     with pytest.raises(RuntimeError, match="still running"):
@@ -200,7 +187,7 @@ async def test_local_cross_process_wait_cancel_and_resume_guards(
         monkeypatch.setattr(jobs_mod, name, val)
     run_root, repo = tmp_path / "runs", tmp_path / "repo"
     repo.mkdir()
-    rt = JobRuntime(default_run_root_path=run_root)
+    rt = JobRuntime(base_url="http://127.0.0.1:8190/v1", default_run_root_path=run_root)
 
     for jid, bad_pid in (("bad_none", None), ("bad_bool", True)):
         write_json(run_root / jid / "meta.json", _meta(jid, pid=bad_pid))
@@ -288,7 +275,7 @@ async def test_local_guards_cleanup_status_race_and_active_hold(
     repo, run_root = tmp_path / "repo", tmp_path / "runs"
     init_git_repo(repo)
     run_root.mkdir()
-    rt = JobRuntime(default_run_root_path=run_root)
+    rt = JobRuntime(base_url="http://127.0.0.1:8190/v1", default_run_root_path=run_root)
 
     for bad_id in ("", ".", "..", "a/b", "a\\b", "a\x00b"):
         with pytest.raises(ValueError, match="Invalid job_id"):
@@ -568,6 +555,7 @@ async def test_local_worktree_err_create_guards_and_cancel_cleanup(
         prepared = rt._prepare_local_runtime(
             spec=rt._get_mechanism("m_wt"), job_id="wt_err_job", job_dir=wt_job_dir, meta=meta,
             initial_messages=None, base_turn_offset=0, base_tokens_offset={"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0},
+            effective_base_url="http://127.0.0.1:8190/v1",
         )
         rt._spawn_local_task(prepared)
         res = await rt.wait("wt_err_job", run_root=run_root)
@@ -607,7 +595,7 @@ async def test_local_reconcile_spawn_errors_and_spec_cancel(
 
     repo = tmp_path / "repo"
     init_git_repo(repo)
-    rt_spawn = JobRuntime(default_run_root_path=tmp_path / "spawn_runs")
+    rt_spawn = JobRuntime(base_url="http://127.0.0.1:8190/v1", default_run_root_path=tmp_path / "spawn_runs")
     rt_spawn.register_mechanism(MechanismSpec(name="noop", resumable=True, runner=lambda _ctx: asyncio.sleep(0, result=MechanismOutcome(status="ok", messages=[{"role": "assistant", "content": "ok"}]))))
     orig_spawn = rt_spawn._spawn_local_task
     rt_spawn._spawn_local_task = lambda _p: (_ for _ in ()).throw(RuntimeError("spawn exploded"))  # type: ignore[method-assign]
@@ -728,6 +716,8 @@ def test_local_strict_json_tokens_and_commit_serialization_guards(tmp_path: Path
     assert norm({"prompt_tokens": 5, "completion_tokens": 0}) == {"prompt_tokens": 5, "completion_tokens": 0, "reasoning_tokens": 0}
 
     rt = JobRuntime(base_url="http://127.0.0.1:8190/v1", default_run_root_path=tmp_path)
+    # Local plane with base_url=None fails closed.
+    assert JobRuntime(base_url=None).base_url is None
     cyc: list[Any] = []
     cyc.append(cyc)
     deep: Any = "leaf"

@@ -1,8 +1,9 @@
-"""Pure ASGI Bearer/gzip/SSE-keepalive reverse proxy.
+"""Pure ASGI HTTP reverse proxy for local vLLM backends (gzip inflate, SSE keepalive, optional Bearer auth).
 
 Strictly Layer 1 (zero imports from ``core/``, ``mechanisms/``, or ``interfaces/``).
-Only needed for NAT-trapped backends (e.g., Colab); direct local/LAN/cloud endpoints
-bypass this module completely.
+Deployed in front of local ``vLLM :8000`` (default ``:8080``) for ``plane="local"``:
+lossless streaming gzip inflate, 20s SSE keepalive, and either strict Bearer auth
+(default for untrusted ingress) or explicit ``--no-auth`` (private mesh / loopback).
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import argparse
 import asyncio
 import contextlib
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -283,10 +285,57 @@ async def _read_request_body(
     return b"" if on_chunk is not None else b"".join(chunks)
 
 
-def build_remote_auth_proxy_app(
+_PRIVATE_BIND_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _normalize_bind_host(host: str) -> str:
+    raw = host.strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1].strip()
+    return raw
+
+
+def validate_private_bind_host(host: str) -> str:
+    """Validate that ``host`` is ``localhost`` or an IP in the explicit private/mesh CIDR allowlist.
+
+    Deliberately avoids ``ipaddress.is_private`` because Python 3.11 treats ``0.0.0.0`` and ``::``
+    as private and excludes Tailscale CGNAT ``100.64.0.0/10``.
+    """
+    raw = _normalize_bind_host(host)
+    if not raw:
+        raise ValueError("Bind host must not be empty when authentication is disabled.")
+    if raw.lower() == "localhost":
+        return "localhost"
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Refusing to bind without authentication on host {host!r}: "
+            "expected 'localhost' or an allowed loopback/private/mesh IP."
+        ) from exc
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if any(ip in net for net in _PRIVATE_BIND_NETWORKS):
+        return raw
+    raise ValueError(
+        f"Refusing to bind without authentication on host {host!r}: "
+        "address is outside allowed loopback/private/mesh CIDRs."
+    )
+
+
+def build_inference_proxy_app(
     upstream_url: str,
-    token: str,
+    token: str | None = None,
     *,
+    allow_no_auth: bool = False,
     keepalive_interval_s: float = DEFAULT_KEEPALIVE_INTERVAL_S,
     upstream_transport: httpx.AsyncBaseTransport | None = None,
     connect_timeout_s: float = 15.0,
@@ -295,14 +344,18 @@ def build_remote_auth_proxy_app(
     max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
     max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
 ) -> ASGIApp:
-    """Build a pure ASGI reverse proxy enforcing Bearer auth, gzip inflate, and SSE keepalive.
+    """Build a pure ASGI reverse proxy enforcing optional Bearer auth, gzip inflate, and SSE keepalive.
 
     Uses a single ``pending = asyncio.create_task(anext(it))`` + ``asyncio.wait`` loop for
     SSE ``: keepalive`` comments so upstream async generators are never cancelled on idle ticks.
     """
-    clean_token = token.strip()
-    if not clean_token:
-        raise ValueError("RemoteAuthProxy requires a non-empty Bearer token.")
+    clean_token = (token or "").strip()
+    if allow_no_auth and clean_token:
+        raise ValueError("Cannot pass both a non-empty token and allow_no_auth=True.")
+    if not allow_no_auth and not clean_token:
+        raise ValueError(
+            "InferenceProxy requires a non-empty Bearer token unless allow_no_auth=True."
+        )
     effective_body_timeout_s = connect_timeout_s if body_timeout_s is None else body_timeout_s
     for _tname, _tval in (
         ("keepalive_interval_s", keepalive_interval_s),
@@ -324,7 +377,7 @@ def build_remote_auth_proxy_app(
             f"max_decompressed_bytes must be a positive int, got {max_decompressed_bytes!r}."
         )
 
-    expected_auth_bytes = f"Bearer {clean_token}".encode("utf-8")
+    expected_auth_bytes = None if allow_no_auth else f"Bearer {clean_token}".encode("utf-8")
     base_upstream = upstream_url.rstrip("/")
     owner: dict[str, Any] = {
         "loop": None,
@@ -449,18 +502,21 @@ def build_remote_auth_proxy_app(
             return
 
         raw_headers: list[tuple[bytes, bytes]] = list(scope.get("headers") or [])
-        auth_values = _get_all_headers(raw_headers, b"authorization")
-        if len(auth_values) > 1:
-            await _send_json(send, 400, {"error": "duplicate Authorization header"})
-            return
-        if not auth_values or not hmac.compare_digest(auth_values[0].strip(), expected_auth_bytes):
-            await _send_json(
-                send,
-                401,
-                {"error": "unauthorized"},
-                extra_headers=[(b"www-authenticate", b"Bearer")],
-            )
-            return
+        if expected_auth_bytes is not None:
+            auth_values = _get_all_headers(raw_headers, b"authorization")
+            if len(auth_values) > 1:
+                await _send_json(send, 400, {"error": "duplicate Authorization header"})
+                return
+            if not auth_values or not hmac.compare_digest(
+                auth_values[0].strip(), expected_auth_bytes
+            ):
+                await _send_json(
+                    send,
+                    401,
+                    {"error": "unauthorized"},
+                    extra_headers=[(b"www-authenticate", b"Bearer")],
+                )
+                return
 
         await _ensure_owner_loop()
 
@@ -863,14 +919,15 @@ def build_remote_auth_proxy_app(
     return app
 
 
-class RemoteAuthProxy:
-    """Embedded ``uvicorn.Server`` hosting ``build_remote_auth_proxy_app`` on a pre-bound socket."""
+class InferenceProxy:
+    """Embedded ``uvicorn.Server`` hosting ``build_inference_proxy_app`` on a pre-bound socket."""
 
     def __init__(
         self,
         upstream_url: str,
-        token: str,
+        token: str | None = None,
         *,
+        allow_no_auth: bool = False,
         host: str = "127.0.0.1",
         port: int = 0,
         keepalive_interval_s: float = DEFAULT_KEEPALIVE_INTERVAL_S,
@@ -879,14 +936,15 @@ class RemoteAuthProxy:
         max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
         max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
     ) -> None:
-        if host.startswith("[") and host.endswith("]"):
-            host = host[1:-1]
-        self.host = host
+        self.host = (
+            validate_private_bind_host(host) if allow_no_auth else _normalize_bind_host(host)
+        )
         self._requested_port = port
         self.port: int = port
-        self.app: ASGIApp = build_remote_auth_proxy_app(
+        self.app: ASGIApp = build_inference_proxy_app(
             upstream_url,
             token,
+            allow_no_auth=allow_no_auth,
             keepalive_interval_s=keepalive_interval_s,
             upstream_transport=upstream_transport,
             body_timeout_s=body_timeout_s,
@@ -903,12 +961,12 @@ class RemoteAuthProxy:
         display_host = f"[{self.host}]" if ":" in self.host else self.host
         return f"http://{display_host}:{self.port}"
 
-    async def start(self) -> RemoteAuthProxy:
+    async def start(self) -> InferenceProxy:
         if self._ready is not None:
             ready = self._ready
             await ready.wait()
             if self._task is None:
-                raise RuntimeError("RemoteAuthProxy failed to start")
+                raise RuntimeError("InferenceProxy failed to start")
             return self
         import uvicorn
 
@@ -952,7 +1010,7 @@ class RemoteAuthProxy:
             while not server.started:
                 if task.done():
                     exc = task.exception()
-                    raise RuntimeError(f"RemoteAuthProxy failed to start: {exc}") from exc
+                    raise RuntimeError(f"InferenceProxy failed to start: {exc}") from exc
                 await asyncio.sleep(0.01)
             started_ok = True
             return self
@@ -995,7 +1053,7 @@ class RemoteAuthProxy:
                 if closer is not None:
                     await closer()
 
-    async def __aenter__(self) -> RemoteAuthProxy:
+    async def __aenter__(self) -> InferenceProxy:
         return await self.start()
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -1004,29 +1062,49 @@ class RemoteAuthProxy:
 
 def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="python -m colab_worker.ops.tunnel",
-        description="Run RemoteAuthProxy (Bearer /v1/* + /metrics, gzip inflate, 20s SSE keepalive).",
+        prog="python -m colab_worker.ops.proxy",
+        description="Run InferenceProxy (/v1/* + /metrics, gzip inflate, 20s SSE keepalive, optional Bearer auth).",
     )
     parser.add_argument("--upstream", default="http://127.0.0.1:8000")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--token-env", default="CW_TUNNEL_TOKEN")
+    parser.add_argument("--token-env", default="CW_PROXY_TOKEN")
+    parser.add_argument(
+        "--no-auth",
+        action="store_true",
+        help="Disable Bearer auth (allowed only on localhost or private/mesh CIDR bind hosts).",
+    )
     parser.add_argument("--keepalive-s", type=float, default=DEFAULT_KEEPALIVE_INTERVAL_S)
     args = parser.parse_args(argv)
 
-    token = os.environ.get(args.token_env, "").strip()
-    if not token:
-        print(f"error: environment variable {args.token_env!r} is empty or unset.", file=sys.stderr)
-        return 2
+    if args.no_auth:
+        try:
+            bind_host = validate_private_bind_host(args.host)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        app = build_inference_proxy_app(
+            args.upstream,
+            None,
+            allow_no_auth=True,
+            keepalive_interval_s=args.keepalive_s,
+        )
+    else:
+        token = os.environ.get(args.token_env, "").strip()
+        if not token:
+            print(f"error: environment variable {args.token_env!r} is empty or unset.", file=sys.stderr)
+            return 2
+        bind_host = _normalize_bind_host(args.host)
+        app = build_inference_proxy_app(
+            args.upstream,
+            token,
+            allow_no_auth=False,
+            keepalive_interval_s=args.keepalive_s,
+        )
 
     import uvicorn
 
-    app = build_remote_auth_proxy_app(
-        args.upstream,
-        token,
-        keepalive_interval_s=args.keepalive_s,
-    )
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", access_log=False)
+    uvicorn.run(app, host=bind_host, port=args.port, log_level="warning", access_log=False)
     return 0
 
 

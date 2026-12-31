@@ -17,6 +17,7 @@ import ctypes
 import dataclasses
 import json
 import os
+import posixpath
 import shutil
 import signal
 import subprocess
@@ -31,22 +32,21 @@ from typing import Any, Literal
 
 from colab_worker.core.client import ClientConfig, InferenceClient, ProfileRegistry
 from colab_worker.core.schema import parse_json_strict
-from colab_worker.core.tools.builtins import ProcessTracker, ShellMode, _is_within_root
+from colab_worker.core.tools.builtins import ProcessTracker, ShellMode, is_within_root
 from colab_worker.core.tools.registry import ALL_PERMISSION_MODES, PermissionMode
 from colab_worker.core.trajectory import TrajectoryWriter
 from colab_worker.core.worker import (
-    AdaptiveConcurrencyController,
-    ConcurrencyPolicy,
     RuntimeHooks,
     WorkerExecutionError,
     WorkerPolicy,
-    _resolve_effective_api_key,
-    get_concurrency_controller,
+    normalize_backend_origin,
+    resolve_effective_api_key,
 )
 from colab_worker.mechanisms.dispatch import dispatch_one
 from colab_worker.mechanisms.workflow import WorkflowExecutionError, run_workflow
-from colab_worker.ops.remote_entry import _run_git_text, export_git_patch, validate_job_id
-from colab_worker.ops.remote_jobs import RemoteJobRunner, RemoteTransport
+from colab_worker.ops.remote_entry import export_git_patch, run_git_text, validate_job_id
+from colab_worker.ops.remote_jobs import RemoteJobRunner
+from colab_worker.ops.ssh_transport import SshRemoteTransport
 
 PlaneMode = Literal["local", "remote"]
 WorkspaceMode = Literal["inherit", "worktree"]
@@ -56,11 +56,13 @@ _WAIT_TIMEOUT = 0x00000102
 _ERROR_ACCESS_DENIED = 5
 _TERMINAL_STATES: frozenset[str] = frozenset({"ok", "error", "cancelled", "interrupted"})
 _LOCAL_POLL_INTERVAL_S: float = 0.25
-_REMOTE_CANCEL_GRACE_S: float = 25.0
-_REMOTE_CANCEL_POLL_S: float = 0.5
+_REMOTE_WAIT_POLL_S: float = 2.0  # [UNVERIFIED]
+_REMOTE_CANCEL_GRACE_S: float = 25.0  # [UNVERIFIED]
+_REMOTE_CANCEL_POLL_S: float = 1.0  # [UNVERIFIED]
 _CROSS_PROC_CANCEL_GRACE_S: float = 5.0
 _CROSS_PROC_CANCEL_KILL_GRACE_S: float = 2.0
 _CROSS_PROC_CANCEL_POLL_S: float = 0.1
+_DEFAULT_REMOTE_BASE_URL: str = "http://127.0.0.1:8000/v1"
 
 @dataclass(frozen=True)
 class _LocalJobEntry:
@@ -68,6 +70,8 @@ class _LocalJobEntry:
     tracker: ProcessTracker
     loop: asyncio.AbstractEventLoop
     attempt_id: str
+    origin: str = ""
+    owner_runtime_id: int = 0
 
 
 ATTEMPT_RESET_FIELDS: dict[str, Any] = {
@@ -92,6 +96,7 @@ class _PreparedLocalRuntime:
     is_multi_agent: bool
     latest_messages: list[dict[str, Any]]
     get_last_summary: Callable[[], Any]
+    origin: str = ""
 
 
 ResultReadState = Literal["missing", "corrupt", "stale", "valid"]
@@ -99,6 +104,7 @@ ResultReadState = Literal["missing", "corrupt", "stale", "valid"]
 # Module-level registries of active/transitioning in-process jobs keyed by normalized real job_dir.
 _ACTIVE_LOCAL_JOBS: dict[str, _LocalJobEntry] = {}
 _TRANSITIONING_JOBS: set[str] = set()
+_REMOTE_SYNC_INFLIGHT: dict[str, asyncio.Task[dict[str, Any]]] = {}
 
 if os.name == "nt":
     from ctypes import wintypes
@@ -124,6 +130,39 @@ def _new_attempt_id() -> str:
 
 def _job_key(job_dir: Path) -> str:
     return os.path.normcase(os.path.realpath(str(job_dir)))
+
+
+def _strip_url_userinfo(url: str | None) -> str | None:
+    """Strip ``user:pass@`` from a URL while preserving scheme, IPv6 brackets, port, and path."""
+    if url is None:
+        return None
+    raw = str(url).strip()
+    if not raw:
+        return None
+    scheme_prefix = ""
+    rest = raw
+    if "://" in raw:
+        scheme, _, rest = raw.partition("://")
+        scheme_prefix = f"{scheme}://"
+    end = len(rest)
+    for sep in ("/", "?", "#"):
+        idx = rest.find(sep)
+        if idx != -1 and idx < end:
+            end = idx
+    authority = rest[:end]
+    tail = rest[end:]
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    return f"{scheme_prefix}{authority}{tail}"
+
+
+async def _await_remote_sync_inflight(key: str) -> None:
+    """Drain any same-loop in-flight ``sync_status`` task for ``key`` before mutating job state."""
+    task = _REMOTE_SYNC_INFLIGHT.get(key)
+    if task is None or task.done():
+        return
+    if task.get_loop() is asyncio.get_running_loop():
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def _normalize_tokens(tokens: Mapping[str, Any] | None) -> dict[str, int]:
@@ -255,7 +294,7 @@ def default_run_root() -> Path:
     return base / "runs"
 
 
-def _parse_bool_env(name: str, default: bool = False) -> bool:
+def parse_bool_env(name: str, default: bool = False) -> bool:
     raw = os.environ.get(name, "").strip().lower()
     if not raw:
         return default
@@ -300,7 +339,7 @@ def _stage_commit_files(stage_dir: Path, job_dir: Path, *, include_result: bool)
 def _atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = (
-        json.dumps(data, ensure_ascii=False, indent=2, default=_json_default, allow_nan=False)
+        json.dumps(data, ensure_ascii=False, indent=2, default=json_default, allow_nan=False)
         + "\n"
     )
     fd, tmp_name = tempfile.mkstemp(
@@ -322,7 +361,7 @@ def _atomic_write_json(path: Path, data: Any) -> None:
         raise
 
 
-def _json_default(obj: Any) -> Any:
+def json_default(obj: Any) -> Any:
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         return dataclasses.asdict(obj)
     return str(obj)
@@ -385,10 +424,10 @@ def _filter_main_repo_from_allowed_roots(
         if cand_key in seen:
             continue
         if (
-            _is_within_root(cand_real, repo_real)
-            or _is_within_root(repo_real, cand_real)
-            or _is_within_root(cand_real, target_real)
-            or _is_within_root(target_real, cand_real)
+            is_within_root(cand_real, repo_real)
+            or is_within_root(repo_real, cand_real)
+            or is_within_root(cand_real, target_real)
+            or is_within_root(target_real, cand_real)
         ):
             continue
         filtered.append(str(raw))
@@ -408,7 +447,7 @@ def _create_worktree(
     )
     rel_posix = rel_sub.replace("\\", "/")
     if rel_posix != ".":
-        check = _run_git_text(repo_top, ["cat-file", "-t", f"{base_commit}:{rel_posix}"])
+        check = run_git_text(repo_top, ["cat-file", "-t", f"{base_commit}:{rel_posix}"])
         if check.returncode != 0 or check.stdout.strip() != "tree":
             raise ValueError(
                 f"Target subdirectory {rel_posix!r} does not exist at commit {base_commit!r}."
@@ -416,7 +455,7 @@ def _create_worktree(
     wt_existed = wt_dir.exists()
     wt_dir.parent.mkdir(parents=True, exist_ok=True)
     if not wt_existed:
-        proc = _run_git_text(repo_top, ["worktree", "add", "--detach", str(wt_dir), base_commit])
+        proc = run_git_text(repo_top, ["worktree", "add", "--detach", str(wt_dir), base_commit])
         if proc.returncode != 0:
             raise RuntimeError(
                 f"Failed to create git worktree at {wt_dir}: {proc.stderr.strip()}"
@@ -451,16 +490,16 @@ def _finalize_worktree(
         patch_name="worktree.patch",
     )
     if not changed_any:
-        _run_git_text(repo_top, ["worktree", "remove", "--force", str(wt_dir)])
-        _run_git_text(repo_top, ["worktree", "prune"])
+        run_git_text(repo_top, ["worktree", "remove", "--force", str(wt_dir)])
+        run_git_text(repo_top, ["worktree", "prune"])
         return True, None, []
     return False, patch_rel, changed
 
 
 def _remove_worktree_force(repo_top: Path | None, wt_dir: Path) -> None:
     if repo_top is not None and repo_top.exists():
-        _run_git_text(repo_top, ["worktree", "remove", "--force", str(wt_dir)])
-        _run_git_text(repo_top, ["worktree", "prune"])
+        run_git_text(repo_top, ["worktree", "remove", "--force", str(wt_dir)])
+        run_git_text(repo_top, ["worktree", "prune"])
     if wt_dir.exists():
         shutil.rmtree(wt_dir, ignore_errors=True)
 
@@ -523,13 +562,11 @@ class JobContext:
     role: str
     plane: PlaneMode
     api_key: str | None
-    controller: AdaptiveConcurrencyController
     profile_registry: ProfileRegistry | None
     trajectory_writer: Any
     hooks: RuntimeHooks
     payload: Mapping[str, Any]
     worker_policy: WorkerPolicy
-    include_batch_search_alias: bool
     client: InferenceClient | None = None
     initial_messages: Sequence[dict[str, Any]] | None = None
     resume_count: int = 0
@@ -574,10 +611,8 @@ async def _run_subagent_mechanism(ctx: JobContext) -> MechanismOutcome:
         role=ctx.role,
         operator=str(ctx.payload.get("operator") or ctx.role or "subagent"),
         allowed_roots=ctx.allowed_roots,
-        include_batch_search_alias=ctx.include_batch_search_alias,
         profile_registry=ctx.profile_registry,
         client=ctx.client,
-        controller=ctx.controller,
         trajectory_writer=ctx.trajectory_writer,
         api_key=ctx.api_key,
         hooks=ctx.hooks,
@@ -614,11 +649,9 @@ async def _run_workflow_mechanism(ctx: JobContext) -> MechanismOutcome:
         permission_mode=ctx.permission_mode,
         policy=ctx.worker_policy,
         allowed_roots=ctx.allowed_roots,
-        include_batch_search_alias=ctx.include_batch_search_alias,
         model_map=model_map,
         profile_registry=ctx.profile_registry,
         client=ctx.client,
-        controller=ctx.controller,
         trajectory_writer=ctx.trajectory_writer,
         api_key=ctx.api_key,
         hooks=ctx.hooks,
@@ -644,49 +677,41 @@ class JobRuntime:
     def __init__(
         self,
         *,
-        base_url: str = "http://127.0.0.1:8000/v1",
-        profile_env: str | Path | None = None,
+        base_url: str | None = None,
         shell_mode: ShellMode | None = None,
         compress_requests: bool | None = None,
         api_key: str | None = None,
         profiles_dir: str | Path | None = None,
-        include_batch_search_alias: bool | None = None,
-        remote_transport: RemoteTransport | None = None,
+        ssh_target: str | None = None,
+        remote_run_root: str = "/tmp/colab_worker_jobs",
+        remote_python: str = "python3",
         remote_base_url: str | None = None,
         remote_runner: RemoteJobRunner | None = None,
+        remote_runner_factory: Callable[[str, str, str], RemoteJobRunner] | None = None,
         default_run_root_path: str | Path | None = None,
         client: InferenceClient | None = None,
-        controller: AdaptiveConcurrencyController | None = None,
         worker_policy: WorkerPolicy | None = None,
         load_project_instructions: bool | None = None,
     ) -> None:
         self.base_url = base_url
-        env_profile = os.environ.get("COLAB_WORKER_PROFILE_ENV", "").strip()
-        if profile_env is not None:
-            cleaned_profile = profile_env.strip() if isinstance(profile_env, str) else profile_env
-            self.profile_env: Path | None = (
-                Path(cleaned_profile)
-                if cleaned_profile
-                else (Path(env_profile) if env_profile else None)
-            )
-        else:
-            self.profile_env = Path(env_profile) if env_profile else None
         self.shell_mode: ShellMode | None = shell_mode
         self._explicit_compress_requests: bool | None = (
             None if compress_requests is None else bool(compress_requests)
         )
-        self._explicit_batch_search_alias: bool | None = (
-            None if include_batch_search_alias is None else bool(include_batch_search_alias)
-        )
         self.api_key = api_key
         self.profiles_dir = Path(profiles_dir) if profiles_dir is not None else None
+        self.ssh_target = ssh_target.strip() if isinstance(ssh_target, str) and ssh_target.strip() else None
+        self.remote_run_root = remote_run_root.rstrip("/") or "/"
+        cleaned_py = remote_python.strip() if isinstance(remote_python, str) else ""
+        if not cleaned_py:
+            raise ValueError(f"remote_python must be a non-empty string, got {remote_python!r}.")
+        self.remote_python = cleaned_py
         self.remote_base_url = remote_base_url
-        self.remote_runner = remote_runner or (
-            RemoteJobRunner(remote_transport) if remote_transport is not None else None
-        )
+        self.remote_runner = remote_runner
+        self._remote_runner_factory = remote_runner_factory
+        self._ssh_transports: dict[str, SshRemoteTransport] = {}
         self._default_run_root = Path(default_run_root_path) if default_run_root_path is not None else None
         self._injected_client = client
-        self._injected_controller = controller
         self._explicit_worker_policy: WorkerPolicy | None = worker_policy
         self._base_worker_policy: WorkerPolicy = worker_policy or WorkerPolicy()
         self._explicit_load_project_instructions: bool | None = (
@@ -701,6 +726,68 @@ class JobRuntime:
         self.register_mechanism(
             MechanismSpec(name="workflow", resumable=False, runner=_run_workflow_mechanism)
         )
+
+    def _remote_root_from_meta(self, meta: Mapping[str, Any] | None) -> str:
+        if meta is not None:
+            raw_jdir = meta.get("remote_job_dir")
+            if isinstance(raw_jdir, str) and raw_jdir.strip():
+                parent = posixpath.dirname(raw_jdir.strip().rstrip("/"))
+                if parent:
+                    return parent.rstrip("/") or "/"
+        return self.remote_run_root
+
+    def _remote_python_from_meta(
+        self,
+        meta: Mapping[str, Any] | None,
+        *,
+        explicit: str | None = None,
+    ) -> str:
+        for candidate in (
+            explicit,
+            meta.get("remote_python") if meta is not None else None,
+            self.remote_python,
+            "python3",
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+        return "python3"
+
+    def _get_remote_runner(
+        self,
+        *,
+        ssh_target: str | None = None,
+        remote_run_root: str | None = None,
+        remote_python: str | None = None,
+    ) -> RemoteJobRunner:
+        target = ssh_target.strip() if isinstance(ssh_target, str) and ssh_target.strip() else self.ssh_target
+        root = (remote_run_root.rstrip("/") or "/") if remote_run_root is not None else self.remote_run_root
+        py = self._remote_python_from_meta(None, explicit=remote_python)
+
+        if target is None:
+            if self.remote_runner is not None:
+                return self.remote_runner
+            raise ValueError("Remote plane requires ssh_target or remote_runner.")
+        if self._remote_runner_factory is not None:
+            return self._remote_runner_factory(target, root, py)
+        if self.remote_runner is not None and (
+            ssh_target is None or self.ssh_target is None or target == self.ssh_target
+        ):
+            return self.remote_runner
+        transport = self._ssh_transports.get(target)
+        if transport is None:
+            transport = SshRemoteTransport(target)
+            self._ssh_transports[target] = transport
+        return RemoteJobRunner(transport, remote_run_root=root, remote_python=py)
+
+    def active_local_counts_by_base_url(self) -> dict[str, int]:
+        """Return live in-process local job counts keyed by normalized backend origin."""
+        counts: dict[str, int] = {}
+        for key in list(_ACTIVE_LOCAL_JOBS):
+            entry = self._get_active_local_entry(Path(key))
+            if entry is None or not entry.origin:
+                continue
+            counts[entry.origin] = counts.get(entry.origin, 0) + 1
+        return counts
 
     def register_mechanism(self, spec: MechanismSpec, *, replace: bool = False) -> None:
         if not spec.name:
@@ -770,14 +857,7 @@ class JobRuntime:
             return meta["compress_requests"]
         if self._base_worker_policy.client_config is not None:
             return bool(self._base_worker_policy.client_config.compress_requests)
-        return _parse_bool_env("COLAB_WORKER_COMPRESS_REQUESTS", default=False)
-
-    def _resolve_batch_search_alias(self, meta: Mapping[str, Any] | None = None) -> bool:
-        if self._explicit_batch_search_alias is not None:
-            return self._explicit_batch_search_alias
-        if meta is not None and isinstance(meta.get("include_batch_search_alias"), bool):
-            return meta["include_batch_search_alias"]
-        return _parse_bool_env("COLAB_WORKER_BATCH_SEARCH_ALIAS", default=False)
+        return parse_bool_env("COLAB_WORKER_COMPRESS_REQUESTS", default=False)
 
     def _resolve_load_project_instructions(self, meta: Mapping[str, Any] | None = None) -> bool:
         if self._explicit_load_project_instructions is not None:
@@ -808,21 +888,19 @@ class JobRuntime:
         resume_count: int = 0,
         remote_job_dir: str | None = None,
         compress_requests: bool | None = None,
-        include_batch_search_alias: bool | None = None,
         load_project_instructions: bool | None = None,
         worker_policy: Mapping[str, Any] | None = None,
         attempt_id: str | None = None,
+        service_tag: str | None = None,
+        base_url: str | None = None,
+        remote_ssh_target: str | None = None,
+        remote_python: str | None = None,
     ) -> dict[str, Any]:
         now = _now_iso()
         resolved_compress = (
             self._resolve_compress_requests()
             if compress_requests is None
             else bool(compress_requests)
-        )
-        resolved_alias = (
-            self._resolve_batch_search_alias()
-            if include_batch_search_alias is None
-            else bool(include_batch_search_alias)
         )
         resolved_lpi = (
             self._resolve_load_project_instructions()
@@ -859,11 +937,14 @@ class JobRuntime:
             "created_at": now,
             "updated_at": now,
             "error": None,
+            "service_tag": service_tag,
+            "base_url": _strip_url_userinfo(base_url),
+            "remote_ssh_target": remote_ssh_target,
+            "remote_python": remote_python,
             "remote_job_dir": remote_job_dir,
             "patch_path": None,
             "changed_files": [],
             "compress_requests": resolved_compress,
-            "include_batch_search_alias": resolved_alias,
             "load_project_instructions": resolved_lpi,
             "worker_policy": resolved_wp,
             "payload": dict(payload),
@@ -878,6 +959,16 @@ class JobRuntime:
         base_tokens_offset: Mapping[str, int] | None = None,
         initial_messages_file: str | None = None,
     ) -> dict[str, Any]:
+        # Remote loopback defaults: never leak client base_url, api_key, or compress_requests=True.
+        effective_remote_base = self.remote_base_url or _DEFAULT_REMOTE_BASE_URL
+        effective_remote_key = (
+            resolve_effective_api_key(
+                api_key=self.api_key,
+                policy=self._base_worker_policy,
+            )
+            if self.remote_base_url is not None
+            else None
+        )
         spec: dict[str, Any] = {
             "job_id": meta["job_id"],
             "attempt_id": meta.get("attempt_id"),
@@ -885,23 +976,11 @@ class JobRuntime:
             "preset": meta["preset"],
             "permission_mode": meta["permission_mode"],
             "role": meta["role"],
-            "base_url": self.remote_base_url or self.base_url,
-            "api_key": _resolve_effective_api_key(
-                api_key=self.api_key,
-                policy=self._base_worker_policy,
-            ),
+            "base_url": effective_remote_base,
+            "api_key": effective_remote_key,
             "payload": dict(meta.get("payload") or {}),
             "shell_mode": self.shell_mode,
-            "compress_requests": (
-                meta["compress_requests"]
-                if isinstance(meta.get("compress_requests"), bool)
-                else False
-            ),
-            "include_batch_search_alias": (
-                meta["include_batch_search_alias"]
-                if isinstance(meta.get("include_batch_search_alias"), bool)
-                else False
-            ),
+            "compress_requests": False,
             "load_project_instructions": (
                 meta["load_project_instructions"]
                 if isinstance(meta.get("load_project_instructions"), bool)
@@ -912,6 +991,13 @@ class JobRuntime:
         wp_raw = meta.get("worker_policy")
         if wp_raw:
             wp_clean = WorkerPolicy.from_remote_dict(wp_raw).to_remote_dict()
+            cc = wp_clean.get("client_config")
+            if isinstance(cc, dict) and cc.get("compress_requests"):
+                cc = {k: v for k, v in cc.items() if k != "compress_requests"}
+                if cc:
+                    wp_clean["client_config"] = cc
+                else:
+                    wp_clean.pop("client_config", None)
             if wp_clean:
                 spec["worker_policy"] = wp_clean
         if base_turn_offset is not None:
@@ -920,19 +1006,6 @@ class JobRuntime:
             spec["base_tokens_offset"] = dict(base_tokens_offset)
         if initial_messages_file is not None:
             spec["initial_messages_file"] = initial_messages_file
-        remote_policy: ConcurrencyPolicy | None = (
-            self._injected_controller.policy
-            if self._injected_controller is not None
-            else (
-                ConcurrencyPolicy.from_env_file(self.profile_env)
-                if self.profile_env is not None
-                else None
-            )
-        )
-        if remote_policy is not None:
-            overrides = remote_policy.to_overrides_dict()
-            if overrides:
-                spec["concurrency_policy"] = overrides
         return spec
 
     @staticmethod
@@ -1066,20 +1139,20 @@ class JobRuntime:
 
     async def _commit_remote_launch(
         self,
+        runner: RemoteJobRunner,
         job_dir: Path,
         meta: dict[str, Any],
         *,
         unlink_stale_result: bool = False,
     ) -> None:
         """Persist remote launch/resume ``meta.json``, rolling back remotely on local ``OSError``."""
-        assert self.remote_runner is not None
         job_id = str(meta["job_id"])
         try:
             meta["updated_at"] = _now_iso()
             _atomic_write_json(job_dir / "meta.json", meta)
         except BaseException:
             try:
-                await self.remote_runner.cancel_job(job_id)
+                await runner.cancel_job(job_id)
             except Exception:
                 pass
             raise
@@ -1089,10 +1162,8 @@ class JobRuntime:
             except OSError:
                 pass
 
-    async def _probe_remote(self, attr: str, *args: Any) -> str:
-        if self.remote_runner is None:
-            return "UNKNOWN"
-        fn = getattr(self.remote_runner, attr, None)
+    async def _probe_remote(self, runner: RemoteJobRunner, attr: str, *args: Any) -> str:
+        fn = getattr(runner, attr, None)
         if fn is None:
             return "UNKNOWN"
         try:
@@ -1127,24 +1198,6 @@ class JobRuntime:
         _atomic_write_json(job_dir / "meta.json", meta)
         return meta
 
-    def _build_controller(self) -> AdaptiveConcurrencyController:
-        if self._injected_controller is not None:
-            return self._injected_controller
-        policy = (
-            ConcurrencyPolicy.from_env_file(self.profile_env)
-            if self.profile_env is not None
-            else None
-        )
-        effective_api_key = _resolve_effective_api_key(
-            api_key=self.api_key,
-            policy=self._base_worker_policy,
-        )
-        return get_concurrency_controller(
-            self.base_url,
-            policy=policy,
-            api_key=effective_api_key,
-        )
-
     def _load_meta(self, job_dir: Path) -> dict[str, Any]:
         meta_path = job_dir / "meta.json"
         if not meta_path.is_file():
@@ -1164,6 +1217,10 @@ class JobRuntime:
         plane: PlaneMode = "local",
         role: str = "worker",
         allowed_roots: Sequence[str | Path] | None = None,
+        base_url: str | None = None,
+        ssh_target: str | None = None,
+        service_tag: str | None = None,
+        remote_python: str | None = None,
     ) -> JobHandle:
         """Start any registered mechanism asynchronously in ``local`` or ``remote`` plane."""
         spec = self._get_mechanism(mechanism)
@@ -1175,12 +1232,33 @@ class JobRuntime:
             raise ValueError(f"Invalid workspace {workspace!r}; expected 'inherit' or 'worktree'.")
         if plane not in ("local", "remote"):
             raise ValueError(f"Invalid plane {plane!r}; expected 'local' or 'remote'.")
-        if plane == "remote" and self.remote_runner is None:
-            raise ValueError("Remote plane requires remote_transport or remote_runner.")
         if plane == "remote" and workspace == "worktree":
             raise ValueError(
                 "plane='remote' does not support workspace='worktree'; use workspace='inherit'."
             )
+
+        effective_base_url: str | None = None
+        effective_ssh_target: str | None = None
+        effective_remote_python: str | None = None
+        runner: RemoteJobRunner | None = None
+
+        if plane == "remote":
+            effective_ssh_target = (
+                ssh_target.strip()
+                if isinstance(ssh_target, str) and ssh_target.strip()
+                else self.ssh_target
+            )
+            effective_remote_python = self._remote_python_from_meta(None, explicit=remote_python)
+            runner = self._get_remote_runner(
+                ssh_target=effective_ssh_target,
+                remote_run_root=self.remote_run_root,
+                remote_python=effective_remote_python,
+            )
+        else:
+            raw_base = base_url if base_url is not None else self.base_url
+            if not isinstance(raw_base, str) or not raw_base.strip():
+                raise ValueError("Local plane requires base_url.")
+            effective_base_url = raw_base.strip()
 
         root_path = self._resolve_run_root(run_root)
         job_id = uuid.uuid4().hex[:12]
@@ -1192,7 +1270,7 @@ class JobRuntime:
             target_real = os.path.realpath(str(target_path))
             for extra in allowed_roots or ():
                 extra_real = os.path.realpath(str(extra))
-                if not _is_within_root(extra_real, target_real):
+                if not is_within_root(extra_real, target_real):
                     raise ValueError(
                         f"Remote plane does not support allowed_root outside target_root: "
                         f"{extra!r} (target_root={str(target_path)!r})."
@@ -1215,22 +1293,28 @@ class JobRuntime:
 
         try:
             if plane == "local" and workspace == "worktree":
-                top_proc = _run_git_text(target_path, ["rev-parse", "--show-toplevel"])
-                if top_proc.returncode != 0 or not top_proc.stdout.strip():
-                    raise ValueError(
-                        f"workspace='worktree' requires a git repository, but {target_path} is not inside one."
-                    )
-                repo_top = Path(top_proc.stdout.strip()).resolve()
-                head_proc = _run_git_text(repo_top, ["rev-parse", "HEAD"])
-                if head_proc.returncode != 0 or not head_proc.stdout.strip():
-                    raise ValueError(
-                        f"Failed to resolve HEAD commit in {repo_top}: {head_proc.stderr.strip()}"
-                    )
-                base_commit = head_proc.stdout.strip()
                 wt_dir = job_dir / "worktree"
-                wt_existed = wt_dir.exists()
-                workspace_root = _create_worktree(repo_top, target_path, wt_dir, base_commit)
-                wt_created = not wt_existed
+
+                def _setup_worktree() -> tuple[Path, str, Path, bool]:
+                    top_proc = run_git_text(target_path, ["rev-parse", "--show-toplevel"])
+                    if top_proc.returncode != 0 or not top_proc.stdout.strip():
+                        raise ValueError(
+                            f"workspace='worktree' requires a git repository, but {target_path} is not inside one."
+                        )
+                    r_top = Path(top_proc.stdout.strip()).resolve()
+                    head_proc = run_git_text(r_top, ["rev-parse", "HEAD"])
+                    if head_proc.returncode != 0 or not head_proc.stdout.strip():
+                        raise ValueError(
+                            f"Failed to resolve HEAD commit in {r_top}: {head_proc.stderr.strip()}"
+                        )
+                    b_commit = head_proc.stdout.strip()
+                    existed = wt_dir.exists()
+                    ws_root = _create_worktree(r_top, target_path, wt_dir, b_commit)
+                    return r_top, b_commit, ws_root, not existed
+
+                repo_top, base_commit, workspace_root, wt_created = await asyncio.to_thread(
+                    _setup_worktree
+                )
                 effective_allowed = _filter_main_repo_from_allowed_roots(
                     workspace_root, target_path, repo_top, allowed_roots
                 )
@@ -1259,16 +1343,20 @@ class JobRuntime:
                 repo_top=repo_top,
                 base_commit=base_commit,
                 pid=os.getpid() if plane == "local" else None,
+                service_tag=service_tag,
+                base_url=None if plane == "remote" else effective_base_url,
+                remote_ssh_target=effective_ssh_target if plane == "remote" else None,
+                remote_python=effective_remote_python if plane == "remote" else None,
             )
 
             if plane == "remote":
-                assert self.remote_runner is not None
+                assert runner is not None
                 job_dir_existed = job_dir.exists()
                 job_dir.mkdir(parents=True, exist_ok=True)
                 try:
                     remote_spec = self._build_remote_spec(meta, resume_count=0)
                     try:
-                        remote_jdir = await self.remote_runner.launch_job(
+                        remote_jdir = await runner.launch_job(
                             job_id=job_id,
                             job_spec=remote_spec,
                             target_root=target_path,
@@ -1277,14 +1365,14 @@ class JobRuntime:
                     except asyncio.CancelledError:
                         try:
                             await asyncio.wait_for(
-                                self.remote_runner.cancel_job(job_id),
+                                runner.cancel_job(job_id),
                                 timeout=5.0,
                             )
                         except Exception:
                             pass
                         raise
                     meta["remote_job_dir"] = remote_jdir
-                    await self._commit_remote_launch(job_dir, meta, unlink_stale_result=False)
+                    await self._commit_remote_launch(runner, job_dir, meta, unlink_stale_result=False)
                 except BaseException:
                     if not job_dir_existed:
                         try:
@@ -1301,6 +1389,7 @@ class JobRuntime:
                     state="running",
                 )
 
+            assert effective_base_url is not None
             prepared = self._prepare_local_runtime(
                 spec=spec,
                 job_id=job_id,
@@ -1309,6 +1398,7 @@ class JobRuntime:
                 initial_messages=None,
                 base_turn_offset=0,
                 base_tokens_offset=_normalize_tokens(None),
+                effective_base_url=effective_base_url,
             )
             self._commit_and_spawn_local(job_dir, meta, prepared, unlink_stale_result=False)
             return JobHandle(
@@ -1336,6 +1426,10 @@ class JobRuntime:
         plane: PlaneMode = "local",
         role: str = "worker",
         allowed_roots: Sequence[str | Path] | None = None,
+        base_url: str | None = None,
+        ssh_target: str | None = None,
+        service_tag: str | None = None,
+        remote_python: str | None = None,
     ) -> JobHandle:
         """Pure 6+3 single-subagent facade delegating to ``start('subagent', ...)``."""
         return await self.start(
@@ -1349,6 +1443,10 @@ class JobRuntime:
             plane=plane,
             role=role,
             allowed_roots=allowed_roots,
+            base_url=base_url,
+            ssh_target=ssh_target,
+            service_tag=service_tag,
+            remote_python=remote_python,
         )
 
     async def submit_workflow(
@@ -1366,6 +1464,10 @@ class JobRuntime:
         plane: PlaneMode = "local",
         role: str = "workflow",
         allowed_roots: Sequence[str | Path] | None = None,
+        base_url: str | None = None,
+        ssh_target: str | None = None,
+        service_tag: str | None = None,
+        remote_python: str | None = None,
     ) -> JobHandle:
         """Thin workflow facade delegating to ``start('workflow', ...)``."""
         if (script is None) == (script_path is None):
@@ -1387,6 +1489,10 @@ class JobRuntime:
             plane=plane,
             role=role,
             allowed_roots=allowed_roots,
+            base_url=base_url,
+            ssh_target=ssh_target,
+            service_tag=service_tag,
+            remote_python=remote_python,
         )
 
     def _prepare_local_runtime(
@@ -1399,6 +1505,7 @@ class JobRuntime:
         initial_messages: Sequence[dict[str, Any]] | None,
         base_turn_offset: int,
         base_tokens_offset: dict[str, int],
+        effective_base_url: str,
     ) -> _PreparedLocalRuntime:
         """Prepare in-memory runtime state before mutating disk or spawning tasks."""
         tracker = ProcessTracker()
@@ -1410,22 +1517,22 @@ class JobRuntime:
             if isinstance(meta.get("compress_requests"), bool)
             else False
         )
-        resolved_alias = (
-            meta["include_batch_search_alias"]
-            if isinstance(meta.get("include_batch_search_alias"), bool)
-            else False
-        )
         resolved_lpi = (
             meta["load_project_instructions"]
             if isinstance(meta.get("load_project_instructions"), bool)
             else True
         )
-        base_cfg = meta_wp.client_config or ClientConfig(base_url=self.base_url)
+        base_cfg = meta_wp.client_config or ClientConfig(base_url=effective_base_url)
         worker_policy = dataclasses.replace(
             meta_wp,
-            client_config=dataclasses.replace(base_cfg, compress_requests=resolved_compress),
+            client_config=dataclasses.replace(
+                base_cfg,
+                base_url=effective_base_url,
+                compress_requests=resolved_compress,
+            ),
         )
-        effective_api_key = _resolve_effective_api_key(
+        origin = normalize_backend_origin(effective_base_url)
+        effective_api_key = resolve_effective_api_key(
             api_key=self.api_key,
             policy=self._base_worker_policy,
         )
@@ -1434,7 +1541,6 @@ class JobRuntime:
             if self.profiles_dir is not None
             else None
         )
-        controller = self._build_controller()
         is_multi_agent = spec.name == "workflow"
         run_prompt_tok = 0
         run_comp_tok = 0
@@ -1497,7 +1603,7 @@ class JobRuntime:
         ctx = JobContext(
             job_id=job_id,
             run_dir=job_dir,
-            base_url=self.base_url,
+            base_url=effective_base_url,
             workspace_root=Path(meta["workspace_root"]),
             target_root=Path(meta["target_root"]),
             allowed_roots=list(meta["allowed_roots"]),
@@ -1506,13 +1612,11 @@ class JobRuntime:
             role=meta["role"],
             plane=meta["plane"],
             api_key=effective_api_key,
-            controller=controller,
             profile_registry=profile_registry,
             trajectory_writer=None,
             hooks=hooks,
             payload=meta["payload"],
             worker_policy=worker_policy,
-            include_batch_search_alias=resolved_alias,
             client=self._injected_client,
             initial_messages=initial_messages,
             resume_count=int(meta.get("resume_count") or 0),
@@ -1529,6 +1633,7 @@ class JobRuntime:
             is_multi_agent=is_multi_agent,
             latest_messages=latest_messages,
             get_last_summary=_get_last_summary,
+            origin=origin,
         )
 
     def _spawn_local_task(self, prepared: _PreparedLocalRuntime) -> None:
@@ -1782,6 +1887,8 @@ class JobRuntime:
             tracker=tracker,
             loop=loop,
             attempt_id=str(attempt_id or ""),
+            origin=prepared.origin,
+            owner_runtime_id=id(self),
         )
 
     async def run_existing_spec(
@@ -1821,7 +1928,7 @@ class JobRuntime:
         msg_rel = spec_data.get("initial_messages_file")
         if msg_rel:
             msg_path = job_dir / str(msg_rel)
-            if not _is_within_root(os.path.realpath(str(msg_path)), os.path.realpath(str(job_dir))):
+            if not is_within_root(os.path.realpath(str(msg_path)), os.path.realpath(str(job_dir))):
                 raise ValueError(
                     f"initial_messages_file escapes job directory: {msg_rel!r}"
                 )
@@ -1837,17 +1944,15 @@ class JobRuntime:
             if isinstance(spec_data.get("compress_requests"), bool)
             else None
         )
-        alias_spec = (
-            spec_data.get("include_batch_search_alias")
-            if isinstance(spec_data.get("include_batch_search_alias"), bool)
-            else None
-        )
         attempt_id = (
             str(spec_data["attempt_id"])
             if spec_data.get("attempt_id") is not None
             else _new_attempt_id()
         )
 
+        effective_base_url = str(
+            spec_data.get("base_url") or self.base_url or _DEFAULT_REMOTE_BASE_URL
+        )
         meta = self._build_meta(
             job_id=job_id,
             spec=spec,
@@ -1867,10 +1972,10 @@ class JobRuntime:
             resume_count=resume_count,
             remote_job_dir=str(job_dir),
             compress_requests=compress_spec,
-            include_batch_search_alias=alias_spec,
             load_project_instructions=lpi_spec,
             worker_policy=wp_spec,
             attempt_id=attempt_id,
+            base_url=effective_base_url,
         )
         prepared = self._prepare_local_runtime(
             spec=spec,
@@ -1880,6 +1985,7 @@ class JobRuntime:
             initial_messages=initial_messages,
             base_turn_offset=base_turn_offset,
             base_tokens_offset=base_tokens_offset,
+            effective_base_url=effective_base_url,
         )
         self._commit_and_spawn_local(job_dir, meta, prepared, unlink_stale_result=False)
         try:
@@ -1888,7 +1994,145 @@ class JobRuntime:
             await self.cancel(job_id, run_root=root_path)
             raise
 
-    async def wait(self, job_id: str, *, run_root: str | Path | None = None) -> dict[str, Any]:
+    async def _pull_and_commit_remote_result(
+        self,
+        runner: RemoteJobRunner,
+        job_id: str,
+        job_dir: Path,
+        expected_attempt_id: str | None,
+    ) -> dict[str, Any] | None:
+        """Pull remote artifacts into staging and commit terminal state per 4-state contract.
+
+        Returns the committed ``meta`` dict on terminal commit (or stale-attempt skip),
+        or ``None`` when download failed transiently without confirming ``MISSING`` archive.
+        """
+        meta = self._load_meta(job_dir)
+        with tempfile.TemporaryDirectory(
+            dir=job_dir.parent,
+            prefix=f".cw_pull_{job_id}_",
+        ) as stage_tmp:
+            stage_dir = Path(stage_tmp)
+            try:
+                await runner.pull_artifacts(job_id, stage_dir)
+            except Exception as exc:
+                remote_jdir = str(
+                    meta.get("remote_job_dir") or runner.remote_job_dir(job_id)
+                )
+                archive_state = await self._probe_remote(
+                    runner,
+                    "_remote_path_state",
+                    f"{remote_jdir}/artifacts_pull.tar.gz",
+                    "-f",
+                )
+                if archive_state == "MISSING":
+                    return self._commit_terminal_if_current(
+                        job_dir,
+                        expected_attempt_id=expected_attempt_id,
+                        terminal_state="error",
+                        error_kind="remote_pull_missing",
+                        error_message=f"{type(exc).__name__}: {exc}",
+                    )
+                return None
+
+            rstate, result_data = _read_valid_result(
+                stage_dir / "result.json", expected_attempt_id
+            )
+            fresh = self._load_meta(job_dir)
+            if fresh.get("attempt_id") != expected_attempt_id:
+                return fresh
+            if fresh.get("state") in _TERMINAL_STATES:
+                return fresh
+            if (
+                rstate in ("missing", "corrupt", "stale")
+                or result_data is None
+                or not isinstance(result_data.get("status"), str)
+                or result_data.get("status") not in _TERMINAL_STATES
+            ):
+                err_kind, err_msg = _describe_invalid_result(
+                    job_id, rstate, expected_attempt_id, result_data
+                )
+                return self._commit_terminal_if_current(
+                    job_dir,
+                    expected_attempt_id=expected_attempt_id,
+                    terminal_state="error",
+                    error_kind=err_kind,
+                    error_message=err_msg,
+                )
+            _stage_commit_files(stage_dir, job_dir, include_result=True)
+            return self._sync_remote_meta_from_result(
+                job_dir, fresh, result_data=result_data
+            )
+
+    async def _sync_remote_status(
+        self,
+        job_id: str,
+        job_dir: Path,
+        *,
+        ssh_target: str | None = None,
+    ) -> dict[str, Any]:
+        """Internal coalesced remote sync (shares ``_REMOTE_SYNC_INFLIGHT``)."""
+        meta = self._load_meta(job_dir)
+        if meta.get("state") in _TERMINAL_STATES or meta.get("plane") != "remote":
+            return meta
+
+        key = _job_key(job_dir)
+        loop = asyncio.get_running_loop()
+        existing = _REMOTE_SYNC_INFLIGHT.get(key)
+        if existing is not None and not existing.done() and existing.get_loop() is loop:
+            return await asyncio.shield(existing)
+
+        async def _do_sync() -> dict[str, Any]:
+            try:
+                cur_meta = self._load_meta(job_dir)
+                if cur_meta.get("state") in _TERMINAL_STATES or cur_meta.get("plane") != "remote":
+                    return cur_meta
+                target = ssh_target or cur_meta.get("remote_ssh_target") or self.ssh_target
+                runner = self._get_remote_runner(
+                    ssh_target=target,
+                    remote_run_root=self._remote_root_from_meta(cur_meta),
+                    remote_python=self._remote_python_from_meta(cur_meta),
+                )
+                rstate = await self._probe_remote(runner, "liveness", job_id)
+                if rstate != "DEAD":
+                    return self._load_meta(job_dir)
+                committed = await self._pull_and_commit_remote_result(
+                    runner, job_id, job_dir, cur_meta.get("attempt_id")
+                )
+                return committed if committed is not None else self._load_meta(job_dir)
+            finally:
+                if _REMOTE_SYNC_INFLIGHT.get(key) is task:
+                    _REMOTE_SYNC_INFLIGHT.pop(key, None)
+
+        task = asyncio.create_task(_do_sync())
+        _REMOTE_SYNC_INFLIGHT[key] = task
+        return await asyncio.shield(task)
+
+    async def sync_status(
+        self,
+        job_id: str,
+        *,
+        run_root: str | Path | None = None,
+        ssh_target: str | None = None,
+    ) -> dict[str, Any]:
+        """Synchronize remote job status per the 4-state contract (zero network on terminal/local/transitioning)."""
+        job_dir = self._resolve_job_dir(job_id, run_root)
+        meta = self.status(job_id, run_root=run_root)
+        if (
+            meta.get("state") in _TERMINAL_STATES
+            or meta.get("plane") != "remote"
+            or _job_key(job_dir) in _TRANSITIONING_JOBS
+        ):
+            return meta
+        return await self._sync_remote_status(job_id, job_dir, ssh_target=ssh_target)
+
+    async def wait(
+        self,
+        job_id: str,
+        *,
+        run_root: str | Path | None = None,
+        poll_interval_s: float = _REMOTE_WAIT_POLL_S,  # [UNVERIFIED]
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
         """Wait for a job to reach a terminal state and return its ``result.json``."""
         job_dir = self._resolve_job_dir(job_id, run_root)
         active = self._get_active_local_entry(job_dir)
@@ -1905,71 +2149,16 @@ class JobRuntime:
         else:
             meta = self.status(job_id, run_root=run_root)
             if meta.get("plane") == "remote" and meta.get("state") == "running":
-                if self.remote_runner is None:
-                    raise RuntimeError(
-                        f"Cannot wait for running remote job {job_id!r}: remote_runner is not configured."
-                    )
-                expected_attempt_id = meta.get("attempt_id")
-                with tempfile.TemporaryDirectory(
-                    dir=job_dir.parent,
-                    prefix=f".cw_pull_{job_id}_",
-                ) as stage_tmp:
-                    stage_dir = Path(stage_tmp)
-                    try:
-                        await self.remote_runner.wait_and_pull(job_id, stage_dir)
-                    except Exception as exc:
-                        state = await self._probe_remote("liveness", job_id)
-                        if state == "DEAD":
-                            remote_jdir = str(
-                                meta.get("remote_job_dir")
-                                or self.remote_runner.remote_job_dir(job_id)
-                            )
-                            archive_state = await self._probe_remote(
-                                "_remote_path_state", f"{remote_jdir}/artifacts_pull.tar.gz", "-f"
-                            )
-                            if archive_state == "MISSING":
-                                self._commit_terminal_if_current(
-                                    job_dir,
-                                    expected_attempt_id=expected_attempt_id,
-                                    terminal_state="error",
-                                    error_kind="remote_wait_error",
-                                    error_message=f"{type(exc).__name__}: {exc}",
-                                )
-                        raise
-                    rstate, result_data = _read_valid_result(
-                        stage_dir / "result.json", expected_attempt_id
-                    )
-                    fresh = self._load_meta(job_dir)
-                    if fresh.get("attempt_id") != expected_attempt_id:
-                        raise RuntimeError(
-                            _stale_result_error(
-                                job_id,
-                                expected_attempt_id,
-                                fresh.get("attempt_id"),
-                            )
+                deadline = (time.monotonic() + timeout_s) if timeout_s is not None else None
+                while meta.get("state") == "running":
+                    meta = await self.sync_status(job_id, run_root=run_root)
+                    if meta.get("state") in _TERMINAL_STATES:
+                        break
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Remote job {job_id!r} exceeded wait timeout {timeout_s}s."
                         )
-                    if fresh.get("state") in _TERMINAL_STATES:
-                        return self.result(job_id, run_root=run_root)
-                    if rstate == "stale" or rstate in ("missing", "corrupt") or (
-                        result_data is None
-                        or not isinstance(result_data.get("status"), str)
-                        or result_data.get("status") not in _TERMINAL_STATES
-                    ):
-                        err_kind, err_msg = _describe_invalid_result(
-                            job_id, rstate, expected_attempt_id, result_data
-                        )
-                        self._commit_terminal_if_current(
-                            job_dir,
-                            expected_attempt_id=expected_attempt_id,
-                            terminal_state="error",
-                            error_kind=err_kind,
-                            error_message=err_msg,
-                        )
-                        raise RuntimeError(err_msg)
-                    _stage_commit_files(stage_dir, job_dir, include_result=True)
-                    meta = self._sync_remote_meta_from_result(
-                        job_dir, fresh, result_data=result_data
-                    )
+                    await asyncio.sleep(poll_interval_s)
             elif meta.get("plane") == "local" and meta.get("state") == "running":
                 while meta.get("state") == "running":
                     await asyncio.sleep(_LOCAL_POLL_INTERVAL_S)
@@ -2051,6 +2240,10 @@ class JobRuntime:
         prompt: str,
         *,
         run_root: str | Path | None = None,
+        base_url: str | None = None,
+        ssh_target: str | None = None,
+        service_tag: str | None = None,
+        remote_python: str | None = None,
     ) -> JobHandle:
         """Resume a prior job whose registered mechanism declares ``resumable=True``."""
         job_dir = self._resolve_job_dir(job_id, run_root)
@@ -2059,7 +2252,17 @@ class JobRuntime:
             raise RuntimeError(f"Job {job_id!r} is already transitioning (resume in progress).")
         _TRANSITIONING_JOBS.add(key)
         try:
+            await _await_remote_sync_inflight(key)
             meta = self.status(job_id, run_root=run_root)
+            if (
+                meta.get("plane") == "remote"
+                and not self.has_active_task(job_id, run_root=run_root)
+                and meta.get("state") == "running"
+            ):
+                # Use internal sync helper under _TRANSITIONING_JOBS against persisted host (no self-deadlock).
+                meta = await self._sync_remote_status(
+                    job_id, job_dir, ssh_target=meta.get("remote_ssh_target")
+                )
             if self.has_active_task(job_id, run_root=run_root) or meta.get("state") == "running":
                 raise RuntimeError(f"Job {job_id!r} is still running and cannot be resumed yet.")
 
@@ -2106,9 +2309,9 @@ class JobRuntime:
                 "attempt_id": _new_attempt_id(),
                 "resume_count": new_resume_count,
                 "compress_requests": self._resolve_compress_requests(meta),
-                "include_batch_search_alias": self._resolve_batch_search_alias(meta),
                 "load_project_instructions": self._resolve_load_project_instructions(meta),
                 "worker_policy": resolved_wp,
+                "service_tag": service_tag if service_tag is not None else meta.get("service_tag"),
                 "payload": {**dict(meta.get("payload") or {}), "prompt": prompt},
                 "updated_at": _now_iso(),
             }
@@ -2117,16 +2320,29 @@ class JobRuntime:
                 next_meta[_field] = [] if _val == () else _val
 
             if meta.get("plane") == "remote":
-                if self.remote_runner is None:
-                    raise ValueError("Remote resume requires remote_transport or remote_runner.")
+                effective_ssh_target = (
+                    ssh_target.strip()
+                    if isinstance(ssh_target, str) and ssh_target.strip()
+                    else (meta.get("remote_ssh_target") or self.ssh_target)
+                )
+                effective_remote_python = self._remote_python_from_meta(
+                    meta, explicit=remote_python
+                )
+                effective_remote_root = self._remote_root_from_meta(meta)
+                runner = self._get_remote_runner(
+                    ssh_target=effective_ssh_target,
+                    remote_run_root=effective_remote_root,
+                    remote_python=effective_remote_python,
+                )
                 target_real = os.path.realpath(str(meta["target_root"]))
                 for extra in meta.get("allowed_roots") or ():
                     extra_real = os.path.realpath(str(extra))
-                    if not _is_within_root(extra_real, target_real):
+                    if not is_within_root(extra_real, target_real):
                         raise ValueError(
                             f"Remote plane does not support allowed_root outside target_root: "
                             f"{extra!r} (target_root={str(meta['target_root'])!r})."
                         )
+                next_meta["base_url"] = None
                 remote_spec = self._build_remote_spec(
                     next_meta,
                     resume_count=new_resume_count,
@@ -2134,15 +2350,20 @@ class JobRuntime:
                     base_tokens_offset=base_tokens_offset,
                     initial_messages_file="messages.json",
                 )
-                remote_jdir = await self.remote_runner.prepare_resume(
+                remote_jdir = await runner.prepare_resume(
                     job_id=job_id,
                     job_spec=remote_spec,
                     target_root=meta["target_root"],
                     local_job_dir=job_dir,
                     permission_mode=meta["permission_mode"],
                 )
+                # Persist updated remote host/python only after prepare_resume succeeds.
+                next_meta["remote_ssh_target"] = effective_ssh_target
+                next_meta["remote_python"] = effective_remote_python
                 next_meta["remote_job_dir"] = remote_jdir
-                await self._commit_remote_launch(job_dir, next_meta, unlink_stale_result=True)
+                await self._commit_remote_launch(
+                    runner, job_dir, next_meta, unlink_stale_result=True
+                )
                 return JobHandle(
                     job_id=job_id,
                     mechanism=spec.name,
@@ -2152,13 +2373,20 @@ class JobRuntime:
                     state="running",
                 )
 
+            effective_base_url = base_url or meta.get("base_url") or self.base_url
+            if not isinstance(effective_base_url, str) or not effective_base_url.strip():
+                raise ValueError("Local resume requires base_url.")
+            effective_base_url = effective_base_url.strip()
+            next_meta["base_url"] = _strip_url_userinfo(effective_base_url)
+
             wt_created = False
             wt_dir: Path | None = None
             repo_top_path: Path | None = Path(meta["repo_top"]) if meta.get("repo_top") else None
             if meta.get("workspace") == "worktree" and repo_top_path is not None and meta.get("base_commit"):
                 wt_dir = job_dir / "worktree"
                 if not wt_dir.exists():
-                    ws_root = _create_worktree(
+                    ws_root = await asyncio.to_thread(
+                        _create_worktree,
                         repo_top_path,
                         Path(meta["target_root"]),
                         wt_dir,
@@ -2177,6 +2405,7 @@ class JobRuntime:
                     initial_messages=initial_messages,
                     base_turn_offset=base_turn_offset,
                     base_tokens_offset=base_tokens_offset,
+                    effective_base_url=effective_base_url,
                 )
                 self._commit_and_spawn_local(job_dir, next_meta, prepared, unlink_stale_result=True)
             except BaseException:
@@ -2194,139 +2423,148 @@ class JobRuntime:
         finally:
             _TRANSITIONING_JOBS.discard(key)
 
-    async def cancel(self, job_id: str, *, run_root: str | Path | None = None) -> dict[str, Any]:
+    async def cancel(
+        self,
+        job_id: str,
+        *,
+        run_root: str | Path | None = None,
+        ssh_target: str | None = None,
+    ) -> dict[str, Any]:
         """Cancel a running local or remote job, verifying termination before committing."""
         job_dir = self._resolve_job_dir(job_id, run_root)
-        if _job_key(job_dir) in _TRANSITIONING_JOBS:
+        key = _job_key(job_dir)
+        if key in _TRANSITIONING_JOBS:
             raise RuntimeError(
                 f"Job {job_id!r} is currently transitioning and cannot be cancelled yet."
             )
-        meta = self.status(job_id, run_root=run_root)
-        if meta.get("state") in _TERMINAL_STATES:
-            return meta
-        target_attempt_id = meta.get("attempt_id")
+        _TRANSITIONING_JOBS.add(key)
+        try:
+            await _await_remote_sync_inflight(key)
+            meta = self.status(job_id, run_root=run_root)
+            if meta.get("state") in _TERMINAL_STATES:
+                return meta
+            target_attempt_id = meta.get("attempt_id")
 
-        active = self._get_active_local_entry(job_dir)
-        if active is not None:
-            if target_attempt_id is not None and active.attempt_id != target_attempt_id:
+            active = self._get_active_local_entry(job_dir)
+            if active is not None:
+                if target_attempt_id is not None and active.attempt_id != target_attempt_id:
+                    return self._load_meta(job_dir)
+                current_loop = asyncio.get_running_loop()
+                if active.loop is not current_loop:
+                    raise RuntimeError(f"Local job {job_id!r} is owned by another event loop.")
+                active.tracker.kill_all()
+                active.task.cancel()
+                try:
+                    await active.task
+                except asyncio.CancelledError:
+                    cur = asyncio.current_task()
+                    if cur is not None and cur.cancelling() > 0:
+                        raise
                 return self._load_meta(job_dir)
-            current_loop = asyncio.get_running_loop()
-            if active.loop is not current_loop:
-                raise RuntimeError(f"Local job {job_id!r} is owned by another event loop.")
-            active.tracker.kill_all()
-            active.task.cancel()
-            try:
-                await active.task
-            except asyncio.CancelledError:
-                cur = asyncio.current_task()
-                if cur is not None and cur.cancelling() > 0:
-                    raise
-            return self._load_meta(job_dir)
 
-        if meta.get("plane") == "remote":
-            if self.remote_runner is None:
-                raise RuntimeError(
-                    f"Cannot cancel remote job {job_id!r}: remote_runner is not configured."
+            if meta.get("plane") == "remote":
+                effective_ssh = (
+                    ssh_target.strip()
+                    if isinstance(ssh_target, str) and ssh_target.strip()
+                    else (meta.get("remote_ssh_target") or self.ssh_target)
                 )
-            try:
-                await self.remote_runner.cancel_job(job_id)
-            except Exception:
-                pass
-            deadline = time.monotonic() + _REMOTE_CANCEL_GRACE_S
-            rstate = await self._probe_remote("liveness", job_id)
-            while rstate != "DEAD" and time.monotonic() < deadline:
-                remaining = deadline - time.monotonic()
-                await asyncio.sleep(min(_REMOTE_CANCEL_POLL_S, max(0.0, remaining)))
-                rstate = await self._probe_remote("liveness", job_id)
-            if rstate != "DEAD":
-                raise RuntimeError(
-                    f"Remote job {job_id!r} could not be confirmed terminated "
-                    f"(liveness={rstate!r} after {_REMOTE_CANCEL_GRACE_S}s grace)."
+                runner = self._get_remote_runner(
+                    ssh_target=effective_ssh,
+                    remote_run_root=self._remote_root_from_meta(meta),
+                    remote_python=self._remote_python_from_meta(meta),
                 )
-            pull_fn = getattr(self.remote_runner, "pull_artifacts", None)
-            if pull_fn is not None:
-                with tempfile.TemporaryDirectory(
-                    dir=job_dir.parent,
-                    prefix=f".cw_pull_{job_id}_",
-                ) as stage_tmp:
-                    stage_dir = Path(stage_tmp)
-                    try:
-                        await pull_fn(job_id, stage_dir)
-                    except Exception:
-                        pass
-                    rstate, result_data = _read_valid_result(
-                        stage_dir / "result.json", target_attempt_id
+                try:
+                    cancel_res = await runner.cancel_job(job_id)
+                except Exception:
+                    cancel_res = "UNKNOWN"
+
+                if cancel_res == "ALREADY_DEAD":
+                    rstate = "DEAD"
+                elif cancel_res == "UNKNOWN":
+                    rstate = await self._probe_remote(runner, "liveness", job_id)
+                    if rstate != "DEAD":
+                        await asyncio.sleep(_REMOTE_CANCEL_POLL_S)
+                        rstate = await self._probe_remote(runner, "liveness", job_id)
+                else:
+                    deadline = time.monotonic() + _REMOTE_CANCEL_GRACE_S
+                    rstate = await self._probe_remote(runner, "liveness", job_id)
+                    while rstate != "DEAD" and time.monotonic() < deadline:
+                        remaining = deadline - time.monotonic()
+                        await asyncio.sleep(min(_REMOTE_CANCEL_POLL_S, max(0.0, remaining)))
+                        rstate = await self._probe_remote(runner, "liveness", job_id)
+                if rstate != "DEAD":
+                    raise RuntimeError(
+                        f"Remote job {job_id!r} could not be confirmed terminated "
+                        f"(liveness={rstate!r})."
                     )
-                    fresh = self._load_meta(job_dir)
-                    if (
-                        fresh.get("attempt_id") != target_attempt_id
-                        or fresh.get("state") in _TERMINAL_STATES
-                    ):
-                        return fresh
-                    if (
-                        rstate == "valid"
-                        and result_data is not None
-                        and isinstance(result_data.get("status"), str)
-                        and result_data.get("status") in _TERMINAL_STATES
-                    ):
-                        _stage_commit_files(stage_dir, job_dir, include_result=True)
-                        return self._sync_remote_meta_from_result(
-                            job_dir, fresh, result_data=result_data
+                pull_fn = getattr(runner, "pull_artifacts", None)
+                if pull_fn is not None:
+                    with tempfile.TemporaryDirectory(
+                        dir=job_dir.parent,
+                        prefix=f".cw_pull_{job_id}_",
+                    ) as stage_tmp:
+                        stage_dir = Path(stage_tmp)
+                        try:
+                            await pull_fn(job_id, stage_dir)
+                        except Exception:
+                            pass
+                        rstate_read, result_data = _read_valid_result(
+                            stage_dir / "result.json", target_attempt_id
                         )
-                    if rstate != "stale":
-                        _stage_commit_files(stage_dir, job_dir, include_result=False)
-            updated = self._commit_terminal_if_current(
-                job_dir,
-                expected_attempt_id=target_attempt_id,
-                terminal_state="cancelled",
-                error_kind="cancelled",
-                error_message="Job cancelled.",
-            )
-            return updated if updated is not None else meta
+                        fresh = self._load_meta(job_dir)
+                        if (
+                            fresh.get("attempt_id") != target_attempt_id
+                            or fresh.get("state") in _TERMINAL_STATES
+                        ):
+                            return fresh
+                        if (
+                            rstate_read == "valid"
+                            and result_data is not None
+                            and isinstance(result_data.get("status"), str)
+                            and result_data.get("status") in _TERMINAL_STATES
+                        ):
+                            _stage_commit_files(stage_dir, job_dir, include_result=True)
+                            return self._sync_remote_meta_from_result(
+                                job_dir, fresh, result_data=result_data
+                            )
+                        if rstate_read != "stale":
+                            _stage_commit_files(stage_dir, job_dir, include_result=False)
+                updated = self._commit_terminal_if_current(
+                    job_dir,
+                    expected_attempt_id=target_attempt_id,
+                    terminal_state="cancelled",
+                    error_kind="cancelled",
+                    error_message="Job cancelled.",
+                )
+                return updated if updated is not None else meta
 
-        if meta.get("plane") == "local":
-            pid = meta.get("pid")
-            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 and pid != os.getpid():
-                if os.name == "nt":
-                    try:
-                        await asyncio.to_thread(
-                            subprocess.run,
-                            ["taskkill", "/F", "/T", "/PID", str(pid)],
-                            capture_output=True,
-                            timeout=10,
-                            check=False,
-                        )
-                    except Exception:
-                        pass
-                    if is_pid_alive(pid):
+            if meta.get("plane") == "local":
+                pid = meta.get("pid")
+                if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 and pid != os.getpid():
+                    if os.name == "nt":
+                        try:
+                            await asyncio.to_thread(
+                                subprocess.run,
+                                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                                capture_output=True,
+                                timeout=10,
+                                check=False,
+                            )
+                        except Exception:
+                            pass
+                        if is_pid_alive(pid):
+                            try:
+                                os.kill(pid, signal.SIGTERM)
+                            except (ProcessLookupError, PermissionError, OSError):
+                                pass
+                    else:
                         try:
                             os.kill(pid, signal.SIGTERM)
                         except (ProcessLookupError, PermissionError, OSError):
                             pass
-                else:
-                    try:
-                        os.kill(pid, signal.SIGTERM)
-                    except (ProcessLookupError, PermissionError, OSError):
-                        pass
 
-                deadline = time.monotonic() + _CROSS_PROC_CANCEL_GRACE_S
-                while time.monotonic() < deadline:
-                    latest = self._load_meta(job_dir)
-                    if latest.get("state") in _TERMINAL_STATES:
-                        return latest
-                    if not is_pid_alive(pid):
-                        break
-                    await asyncio.sleep(_CROSS_PROC_CANCEL_POLL_S)
-
-                if is_pid_alive(pid) and os.name != "nt":
-                    sigkill = getattr(signal, "SIGKILL", None)
-                    if sigkill is not None:
-                        try:
-                            os.kill(pid, sigkill)
-                        except (ProcessLookupError, PermissionError, OSError):
-                            pass
-                    kill_deadline = time.monotonic() + _CROSS_PROC_CANCEL_KILL_GRACE_S
-                    while time.monotonic() < kill_deadline:
+                    deadline = time.monotonic() + _CROSS_PROC_CANCEL_GRACE_S
+                    while time.monotonic() < deadline:
                         latest = self._load_meta(job_dir)
                         if latest.get("state") in _TERMINAL_STATES:
                             return latest
@@ -2334,25 +2572,43 @@ class JobRuntime:
                             break
                         await asyncio.sleep(_CROSS_PROC_CANCEL_POLL_S)
 
-                latest = self._load_meta(job_dir)
-                if latest.get("state") in _TERMINAL_STATES:
-                    return latest
-                if is_pid_alive(pid):
-                    raise RuntimeError(
-                        f"Local job {job_id!r} (pid={pid}) could not be confirmed terminated."
-                    )
+                    if is_pid_alive(pid) and os.name != "nt":
+                        sigkill = getattr(signal, "SIGKILL", None)
+                        if sigkill is not None:
+                            try:
+                                os.kill(pid, sigkill)
+                            except (ProcessLookupError, PermissionError, OSError):
+                                pass
+                        kill_deadline = time.monotonic() + _CROSS_PROC_CANCEL_KILL_GRACE_S
+                        while time.monotonic() < kill_deadline:
+                            latest = self._load_meta(job_dir)
+                            if latest.get("state") in _TERMINAL_STATES:
+                                return latest
+                            if not is_pid_alive(pid):
+                                break
+                            await asyncio.sleep(_CROSS_PROC_CANCEL_POLL_S)
 
-        latest = self._load_meta(job_dir)
-        if latest.get("state") in _TERMINAL_STATES:
-            return latest
-        updated = self._commit_terminal_if_current(
-            job_dir,
-            expected_attempt_id=meta.get("attempt_id"),
-            terminal_state="cancelled",
-            error_kind="cancelled",
-            error_message="Job cancelled.",
-        )
-        return updated if updated is not None else latest
+                    latest = self._load_meta(job_dir)
+                    if latest.get("state") in _TERMINAL_STATES:
+                        return latest
+                    if is_pid_alive(pid):
+                        raise RuntimeError(
+                            f"Local job {job_id!r} (pid={pid}) could not be confirmed terminated."
+                        )
+
+            latest = self._load_meta(job_dir)
+            if latest.get("state") in _TERMINAL_STATES:
+                return latest
+            updated = self._commit_terminal_if_current(
+                job_dir,
+                expected_attempt_id=meta.get("attempt_id"),
+                terminal_state="cancelled",
+                error_kind="cancelled",
+                error_message="Job cancelled.",
+            )
+            return updated if updated is not None else latest
+        finally:
+            _TRANSITIONING_JOBS.discard(key)
 
     def cleanup(
         self,
@@ -2380,3 +2636,76 @@ class JobRuntime:
             removed = not job_dir.exists()
             return {"job_id": job_id, "cleaned": removed, "removed_job_dir": removed}
         return {"job_id": job_id, "cleaned": not wt_dir.exists(), "removed_job_dir": False}
+
+    async def acleanup(
+        self,
+        job_id: str,
+        *,
+        run_root: str | Path | None = None,
+        remove_job_dir: bool = False,
+    ) -> dict[str, Any]:
+        """Async concurrency-safe cleanup draining any in-flight remote sync before removing."""
+        job_dir = self._resolve_job_dir(job_id, run_root)
+        key = _job_key(job_dir)
+        if key in _TRANSITIONING_JOBS:
+            raise RuntimeError(
+                f"Job {job_id!r} is currently transitioning and cannot be cleaned up yet."
+            )
+        _TRANSITIONING_JOBS.add(key)
+        try:
+            await _await_remote_sync_inflight(key)
+            meta = self.status(job_id, run_root=run_root)
+            active = self._get_active_local_entry(job_dir)
+            if active is not None or meta.get("state") == "running":
+                raise RuntimeError(
+                    f"Job {job_id!r} is still running and cannot be cleaned up yet."
+                )
+            wt_dir = job_dir / "worktree"
+            repo_top = Path(meta["repo_top"]) if meta.get("repo_top") else None
+
+            def _do_remove() -> dict[str, Any]:
+                if wt_dir.exists():
+                    _remove_worktree_force(repo_top, wt_dir)
+                if remove_job_dir and job_dir.exists():
+                    shutil.rmtree(job_dir, ignore_errors=True)
+                    removed = not job_dir.exists()
+                    return {"job_id": job_id, "cleaned": removed, "removed_job_dir": removed}
+                return {
+                    "job_id": job_id,
+                    "cleaned": not wt_dir.exists(),
+                    "removed_job_dir": False,
+                }
+
+            return await asyncio.to_thread(_do_remove)
+        finally:
+            _TRANSITIONING_JOBS.discard(key)
+
+    async def aclose(self) -> None:
+        """Tear down active local tasks owned by this runtime and close cached SSH transports.
+
+        Detached remote jobs are intentionally left running.
+        """
+        current_loop = asyncio.get_running_loop()
+        my_id = id(self)
+        owned_tasks: list[asyncio.Task[None]] = []
+        for entry in list(_ACTIVE_LOCAL_JOBS.values()):
+            if entry.owner_runtime_id != my_id or entry.loop is not current_loop:
+                continue
+            if entry.task.done():
+                continue
+            try:
+                entry.tracker.kill_all()
+            except Exception:
+                pass
+            entry.task.cancel()
+            owned_tasks.append(entry.task)
+        if owned_tasks:
+            await asyncio.gather(*owned_tasks, return_exceptions=True)
+
+        transports = list(self._ssh_transports.values())
+        self._ssh_transports.clear()
+        if transports:
+            await asyncio.gather(
+                *(t.aclose() for t in transports),
+                return_exceptions=True,
+            )

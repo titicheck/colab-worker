@@ -18,7 +18,7 @@ CACHE_SH = REPO_ROOT / "server" / "cache_sync.sh"
 
 
 def _g4_cache_key(**overrides: Any) -> str:
-    parsed = parse_env_file(QWEN4_DIR / "g4-96g.env")
+    parsed = parse_env_file(QWEN4_DIR / "sm120-96g.env")
     kwargs: dict[str, Any] = {
         "sm_arch": "sm120", "model_id": parsed["MODEL_ID"], "model_rev": parsed["MODEL_REV"],
         "vllm_version": "0.36.0", "torch_version": "2.14.0+cu130", "cuda_version": "13.0", "python_version": "3.13.18",
@@ -44,7 +44,7 @@ def _g4_base_env() -> dict[str, str]:
 def test_cache_sync_python_bash_key_parity() -> None:
     bash_bin = require_bash()
     cache_sh = CACHE_SH.as_posix()
-    env_path = QWEN4_DIR / "a100-40g.env"
+    env_path = QWEN4_DIR / "sm80-40g.env"
     parsed = parse_env_file(env_path)
     base_kwargs: dict[str, Any] = {
         "sm_arch": "sm80", "model_id": parsed["MODEL_ID"], "model_rev": parsed["MODEL_REV"],
@@ -92,7 +92,7 @@ def test_cache_sync_python_bash_key_parity() -> None:
 def test_cache_sync_presence_precedence_and_error_guards(tmp_path: Path) -> None:
     bash_bin = require_bash()
     cache_sh = CACHE_SH.as_posix()
-    g4_env = (QWEN4_DIR / "g4-96g.env").as_posix()
+    g4_env = (QWEN4_DIR / "sm120-96g.env").as_posix()
     key_unset = _g4_cache_key()
     key_empty = _g4_cache_key(indexer_kv_dtype="")
     bad_env = tmp_path / "broken.env"
@@ -314,7 +314,7 @@ def test_cache_sync_extract_safety_and_strict_prefix(tmp_path: Path) -> None:
 def test_cache_sync_push_and_pull_curl_protocol(tmp_path: Path) -> None:
     bash_bin = require_bash()
     cache_sh = CACHE_SH.as_posix()
-    g4_env = (QWEN4_DIR / "g4-96g.env").as_posix()
+    g4_env = (QWEN4_DIR / "sm120-96g.env").as_posix()
     key_unset = _g4_cache_key()
 
     empty_t, empty_f, empty_i = tmp_path / "et", tmp_path / "ef", tmp_path / "ei"

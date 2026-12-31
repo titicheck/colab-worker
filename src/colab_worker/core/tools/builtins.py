@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import ctypes
 import os
@@ -14,7 +15,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, NoReturn
 
@@ -56,7 +57,6 @@ _WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
         *(f"LPT{i}" for i in range(1, 10)),
     }
 )
-_MAX_BATCH_SEARCH_QUERIES = 32
 _READONLY_GIT_FLAGS: dict[str, tuple[frozenset[str], frozenset[str], frozenset[str]]] = {
     # subcommand -> (boolean_flags, value_flags, eq_value_flags)
     "status": (
@@ -218,7 +218,7 @@ _ALLOWED_GIT_ENV_VARS: frozenset[str] = frozenset(
 _SHELL_METACHAR_TOKENS: tuple[str, ...] = (";", "|", "&", ">", "<", "`", "$(", "\n", "\r")
 
 
-def _is_within_root(target_real: str, root_real: str) -> bool:
+def is_within_root(target_real: str, root_real: str) -> bool:
     try:
         target_cmp = os.path.normcase(target_real)
         root_cmp = os.path.normcase(root_real)
@@ -238,7 +238,7 @@ class PathJail:
         )
 
     def _is_allowed(self, target_real: str) -> bool:
-        return any(_is_within_root(target_real, root) for root in self.allowed_roots)
+        return any(is_within_root(target_real, root) for root in self.allowed_roots)
 
     def _reject(self, raw_path: str) -> NoReturn:
         if raw_path.startswith("/") or raw_path.startswith("\\"):
@@ -263,7 +263,7 @@ class PathJail:
 
     def _validate_windows_post_resolve(self, raw_path: str, target_real: str) -> None:
         for root in self.allowed_roots:
-            if _is_within_root(target_real, root):
+            if is_within_root(target_real, root):
                 if os.path.normcase(target_real) != os.path.normcase(root):
                     rel = os.path.relpath(target_real, root)
                     self._validate_windows_segments(raw_path, re.split(r"[/\\]", rel))
@@ -321,7 +321,7 @@ class PathJail:
         """Return the first allowed root containing ``target``."""
         target_real = os.path.realpath(str(target))
         for root in self.allowed_roots:
-            if _is_within_root(target_real, root):
+            if is_within_root(target_real, root):
                 return Path(root)
         return Path(self.allowed_roots[0])
 
@@ -882,6 +882,24 @@ _ACTIVE_PROCESS_TRACKER: contextvars.ContextVar[ProcessTracker | None] = context
 )
 
 
+@contextlib.contextmanager
+def bind_process_tracker(
+    fallback_parent: ProcessTracker | None = None,
+) -> Iterator[ProcessTracker]:
+    """Bind a child ``ProcessTracker`` into the active task context for deterministic cleanup."""
+    parent = _ACTIVE_PROCESS_TRACKER.get() or fallback_parent
+    shared = parent.child() if parent is not None else ProcessTracker()
+    token = _ACTIVE_PROCESS_TRACKER.set(shared)
+    try:
+        yield shared
+    except BaseException:
+        shared.kill_all()
+        raise
+    finally:
+        _ACTIVE_PROCESS_TRACKER.reset(token)
+        shared.detach()
+
+
 class _StreamSnapshot(NamedTuple):
     data: bytes
     raw_total: int
@@ -1198,7 +1216,7 @@ def _is_wsl_bash_shim(path: str) -> bool:
     return norm in wsl_shims
 
 
-def _resolve_windows_bash() -> str | None:
+def resolve_windows_bash() -> str | None:
     """Locate native Git Bash on Windows while avoiding the WSL System32 shim."""
     which_bash = shutil.which("bash")
     if which_bash and not _is_wsl_bash_shim(which_bash) and os.path.isfile(which_bash):
@@ -1331,45 +1349,6 @@ def _build_bash_env(
     return env
 
 
-def _parse_batch_query(raw_query: str) -> tuple[str, str, str | None, str | None, bool, bool]:
-    """Parse a ``batch_search`` query without mangling regex backslashes.
-
-    Returns ``(mode, body, in_path, glob_pattern, ignore_case, no_ignore)``.
-    """
-    stripped = raw_query.strip()
-    mode = "text"
-    rest = stripped
-    for prefix in ("re:", "text:", "glob:", "git:"):
-        if stripped.startswith(prefix):
-            mode = prefix[:-1]
-            rest = stripped[len(prefix) :].strip()
-            break
-
-    if mode == "git":
-        return mode, rest, None, None, False, False
-
-    tokens = _split_raw_tokens(rest)
-    in_path: str | None = None
-    glob_pattern: str | None = None
-    ignore_case = False
-    no_ignore = False
-    body_tokens: list[str] = []
-
-    for tok in tokens:
-        if tok == "-i":
-            ignore_case = True
-        elif tok == "-u":
-            no_ignore = True
-        elif tok.startswith("in:") and len(tok) > 3:
-            in_path = tok[3:]
-        elif tok.startswith("glob:") and len(tok) > 5:
-            glob_pattern = tok[5:]
-        else:
-            body_tokens.append(tok)
-
-    return mode, " ".join(body_tokens), in_path, glob_pattern, ignore_case, no_ignore
-
-
 def resolve_search_target(
     read_jail: PathJail,
     base_cwd: Path,
@@ -1449,7 +1428,6 @@ def register_builtin_tools(
     registry: ToolRegistry,
     allowed_roots: Sequence[str | Path],
     *,
-    include_batch_search_alias: bool = False,
     shell_mode: ShellMode | None = None,
     process_tracker: ProcessTracker | None = None,
 ) -> PathJail:
@@ -1734,7 +1712,7 @@ def register_builtin_tools(
             return await run_readonly_git(argv, target_cwd, clamped_timeout)
 
         if os.name == "nt":
-            win_bash = _resolve_windows_bash() if effective_shell_mode in ("bash", "auto") else None
+            win_bash = resolve_windows_bash() if effective_shell_mode in ("bash", "auto") else None
             if win_bash:
                 shell_argv = [win_bash, "-c", command]
                 shell_env = _build_bash_env(using_git_bash=True)
@@ -1834,116 +1812,6 @@ def register_builtin_tools(
         file_path.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write_text(file_path, content)
         return f"Wrote '{path}' ({len(content.encode('utf-8'))} bytes)."
-
-    async def batch_search(
-        queries: list[str],
-        cwd: str | None = None,
-        maxBytes: int = MAX_SEARCH_BYTES,
-    ) -> str:
-        if len(queries) > _MAX_BATCH_SEARCH_QUERIES:
-            raise ValueError(
-                f"batch_search supports at most {_MAX_BATCH_SEARCH_QUERIES} queries (got {len(queries)})."
-            )
-        base_cwd = read_jail.resolve(cwd if cwd is not None else ".", prefer_existing=True)
-        if not base_cwd.exists() or not base_cwd.is_dir():
-            raise NotADirectoryError(f"Search cwd not found or not a directory: '{cwd}'.")
-        cap = min(max(1, maxBytes), MAX_SEARCH_BYTES)
-        active_tracker = _ACTIVE_PROCESS_TRACKER.get() or process_tracker
-        deadline = time.monotonic() + DEFAULT_BASH_TIMEOUT_S
-
-        async def _run_batch_rg(
-            argv: list[str],
-            *,
-            cwd: Path,
-            empty_label: str,
-            timeout_label: str,
-            error_label: str,
-            timeout_s: float,
-        ) -> str:
-            try:
-                return await _run_rg(
-                    argv,
-                    cwd=cwd,
-                    capture_cap=cap,
-                    empty_label=empty_label,
-                    timeout_label=timeout_label,
-                    error_label=error_label,
-                    timeout_s=timeout_s,
-                )
-            except RuntimeError as exc:
-                if active_tracker is not None and active_tracker.is_cancelled:
-                    raise
-                return f"({exc})"
-
-        sections: list[str] = []
-        for raw_q in queries:
-            if active_tracker is not None and active_tracker.is_cancelled:
-                raise RuntimeError("batch_search cancelled.")
-            remaining = deadline - time.monotonic()
-            header = f"=== Query: {raw_q} ==="
-            if remaining <= 0:
-                sections.append(
-                    f"{header}\n(batch_search aggregate timeout of {DEFAULT_BASH_TIMEOUT_S:.1f}s exhausted; remaining queries skipped)"
-                )
-                break
-            mode, body, in_path, glob_pat, ignore_case, no_ignore = _parse_batch_query(raw_q)
-            if mode == "git":
-                _reject_readonly_metachars(
-                    body,
-                    "Shell metacharacter {meta} is not permitted in batch_search git query.",
-                )
-                git_tokens = _split_raw_tokens(body)
-                if not git_tokens or git_tokens[0] != "git":
-                    git_tokens = ["git", *git_tokens]
-                result = await run_readonly_git(git_tokens, base_cwd, remaining)
-                sections.append(f"{header}\n{result}")
-                continue
-
-            rg_bin = _require_rg()
-            target, root, rel_target = resolve_search_target(read_jail, base_cwd, in_path)
-            if not target.exists():
-                sections.append(f"{header}\n(path not found: {in_path or '.'})")
-                continue
-
-            if mode == "glob":
-                argv = _build_rg_argv(
-                    rg_bin,
-                    files_only=True,
-                    rel_target=rel_target,
-                    glob_pat=body or glob_pat,
-                    no_ignore=no_ignore,
-                )
-                result = await _run_batch_rg(
-                    argv,
-                    cwd=root,
-                    empty_label="(no matching files)",
-                    timeout_label="glob",
-                    error_label="rg --files",
-                    timeout_s=remaining,
-                )
-            else:
-                argv = _build_rg_argv(
-                    rg_bin,
-                    files_only=False,
-                    rel_target=rel_target,
-                    pattern=body,
-                    glob_pat=glob_pat,
-                    fixed_strings=mode == "text",
-                    ignore_case=ignore_case,
-                    no_ignore=no_ignore,
-                )
-                result = await _run_batch_rg(
-                    argv,
-                    cwd=root,
-                    empty_label="(no matches)",
-                    timeout_label="rg",
-                    error_label="rg",
-                    timeout_s=remaining,
-                )
-            sections.append(f"{header}\n{result}")
-
-        combined = "\n\n".join(sections)
-        return _truncate_search_text(combined, cap)
 
     coding_only: frozenset[PermissionMode] = frozenset({"coding"})
 
@@ -2045,7 +1913,7 @@ def register_builtin_tools(
                 else " Uses PowerShell (pwsh syntax)."
             )
         elif os.name == "nt":
-            if _resolve_windows_bash():
+            if resolve_windows_bash():
                 shell_hint = (
                     " Uses Git Bash (POSIX shell syntax; use 'python' or 'py -3', not 'python3')."
                 )
@@ -2124,40 +1992,5 @@ def register_builtin_tools(
             loading="eager",
         )
     )
-
-    if include_batch_search_alias:
-        registry.register(
-            ToolSpec(
-                name="batch_search",
-                description=(
-                    "Compatibility alias executing batched text:/re:/glob:/git: queries "
-                    f"(capped at {MAX_SEARCH_BYTES} bytes)."
-                ),
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "queries": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "minItems": 1,
-                            "maxItems": _MAX_BATCH_SEARCH_QUERIES,
-                        },
-                        "cwd": {"type": "string"},
-                        "maxBytes": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": MAX_SEARCH_BYTES,
-                            "default": MAX_SEARCH_BYTES,
-                        },
-                    },
-                    "required": ["queries"],
-                    "additionalProperties": False,
-                },
-                handler=batch_search,
-                allowed_modes=ALL_PERMISSION_MODES,
-                is_builtin=True,
-                loading="eager",
-            )
-        )
 
     return read_jail

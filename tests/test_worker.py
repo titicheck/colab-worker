@@ -11,9 +11,9 @@ import httpx, pytest
 from conftest import chat_resp, models_resp, read_jsonl, scripted_transport, tool_call
 
 from colab_worker.core import (
-    AdaptiveConcurrencyController, ClientConfig, InferenceClient, PresetSpec,
+    ClientConfig, InferenceClient, PresetSpec,
     ProfileRegistry, TrajectoryWriter, WorkerExecutionError, WorkerLoopError,
-    WorkerPolicy, get_concurrency_controller, reset_concurrency_controllers, run_worker,
+    WorkerPolicy, run_worker,
 )
 from colab_worker.core import worker as worker_mod
 from colab_worker.core.client import ClientTimeoutError
@@ -23,7 +23,7 @@ from colab_worker.core.tools.builtins import _ACTIVE_PROCESS_TRACKER, ProcessTra
 from colab_worker.core.trajectory import WorkerSummary
 from colab_worker.core.worker import (
     RuntimeHooks, WorkerResult, _canonical_call_key, _extract_finish_candidate,
-    _resolve_effective_api_key, load_workspace_instructions, sanitize_messages_for_resume,
+    load_workspace_instructions, resolve_effective_api_key, sanitize_messages_for_resume,
 )
 
 
@@ -48,13 +48,11 @@ def _tr(chat: Any = None, *, models: Any = None, recorded: list[dict[str, Any]] 
 @asynccontextmanager
 async def _open_worker(base_url: str, tr: httpx.MockTransport, reg: ProfileRegistry | None = None, **cfg_kw: Any):
     cfg = ClientConfig(base_url=base_url, stream=False, **cfg_kw)
-    ctrl = AdaptiveConcurrencyController(base_url, transport=tr)
     async with InferenceClient(cfg, registry=reg or _make_registry(), transport=tr) as cli:
-        yield cli, ctrl
+        yield cli
 
 
 async def test_run_worker_multiturn_read_file_and_finish_unwrap(tmp_path: Path) -> None:
-    reset_concurrency_controllers()
     (tmp_path / "notes.txt").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
     traj_path = tmp_path / "traj.jsonl"
     recorded: list[dict[str, Any]] = []
@@ -72,9 +70,9 @@ async def test_run_worker_multiturn_read_file_and_finish_unwrap(tmp_path: Path) 
     tool_reg = ToolRegistry(permission_mode="read_only")
     register_builtin_tools(tool_reg, [tmp_path])
     url = "http://127.0.0.1:8000/v1"
-    async with _open_worker(url, tr, _make_registry(echo_reasoning=True)) as (client, ctrl):
+    async with _open_worker(url, tr, _make_registry(echo_reasoning=True)) as client:
         with TrajectoryWriter(traj_path) as writer:
-            result = await run_worker(url, tmp_path, "test-tier", "Read line 2 of notes.txt and finish.", json_schema=schema, registry=tool_reg, role="reader", operator="op-read", client=client, controller=ctrl, trajectory_writer=writer)
+            result = await run_worker(url, tmp_path, "test-tier", "Read line 2 of notes.txt and finish.", json_schema=schema, registry=tool_reg, role="reader", operator="op-read", client=client, trajectory_writer=writer)
     assert "finish" not in tool_reg.active_tool_names()
     chat_reqs = [r["json"] for r in recorded if r["path"].endswith("/chat/completions")]
     assert (result.status, result.result, result.finish_unwrapped, result.loop_detected) == ("ok", {"line": "beta", "count": 1}, True, False)
@@ -89,7 +87,6 @@ async def test_run_worker_multiturn_read_file_and_finish_unwrap(tmp_path: Path) 
 
 
 async def test_run_worker_schema_retry_succeeds_then_exhaustion_aborts(tmp_path: Path) -> None:
-    reset_concurrency_controllers()
     schema = {"type": "object", "properties": {"answer": {"type": "integer"}}, "required": ["answer"], "additionalProperties": False}
     attempt = 0
 
@@ -99,23 +96,22 @@ async def test_run_worker_schema_retry_succeeds_then_exhaustion_aborts(tmp_path:
         return chat_resp("", tool_calls=[tool_call(f"f{attempt}", "finish", {"result": {"answer": "oops" if attempt < 3 else 42}})])
 
     u_ok = "http://127.0.0.1:8001/v1"
-    async with _open_worker(u_ok, _tr(chat=chat_recover)) as (client, ctrl):
-        res = await run_worker(u_ok, tmp_path, "test-tier", "Give integer answer.", json_schema=schema, policy=WorkerPolicy(schema_max_retries=5), client=client, controller=ctrl)
+    async with _open_worker(u_ok, _tr(chat=chat_recover)) as client:
+        res = await run_worker(u_ok, tmp_path, "test-tier", "Give integer answer.", json_schema=schema, policy=WorkerPolicy(schema_max_retries=5), client=client)
     assert res.result == {"answer": 42} and res.summary.schema_retries == 2
 
     traj_path = tmp_path / "retry_fail.jsonl"
     u_fail = "http://127.0.0.1:8002/v1"
-    async with _open_worker(u_fail, _tr(chat=chat_resp("", tool_calls=[tool_call("bad", "finish", {"result": {"wrong": True}})]))) as (client, ctrl):
+    async with _open_worker(u_fail, _tr(chat=chat_resp("", tool_calls=[tool_call("bad", "finish", {"result": {"wrong": True}})]))) as client:
         with TrajectoryWriter(traj_path) as writer:
             with pytest.raises(WorkerExecutionError) as exc_info:
-                await run_worker(u_fail, tmp_path, "test-tier", "Always fail schema.", json_schema=schema, policy=WorkerPolicy(schema_max_retries=2), client=client, controller=ctrl, trajectory_writer=writer)
+                await run_worker(u_fail, tmp_path, "test-tier", "Always fail schema.", json_schema=schema, policy=WorkerPolicy(schema_max_retries=2), client=client, trajectory_writer=writer)
     assert exc_info.value.error_kind == "schema_retries_exceeded" and exc_info.value.summary.schema_retries == 3
     events = read_jsonl(traj_path)
     assert (events[-1]["event"], events[-1]["status"], events[-1]["error_kind"]) == ("worker_end", "error", "schema_retries_exceeded")
 
 
 async def test_turn_budget_notice_and_sliding_window_loop_guard(tmp_path: Path) -> None:
-    reset_concurrency_controllers()
     (tmp_path / "a.txt").write_text("file A", encoding="utf-8")
     (tmp_path / "b.txt").write_text("file B", encoding="utf-8")
     default_pol = WorkerPolicy()
@@ -131,8 +127,8 @@ async def test_turn_budget_notice_and_sliding_window_loop_guard(tmp_path: Path) 
         return chat_resp("", tool_calls=[tool_call(f"t{turn}", "read_file", {"path": "a.txt", "start_line": turn, "end_line": turn})]) if turn < 4 else chat_resp("done")
 
     u_n = "http://127.0.0.1:8003/v1"
-    async with _open_worker(u_n, _tr(chat=notice_chat, recorded=rec_notice)) as (client, ctrl):
-        res = await run_worker(u_n, tmp_path, "test-tier", "Keep reading.", policy=WorkerPolicy(max_turns=4, turn_budget_notice_window=2), client=client, controller=ctrl)
+    async with _open_worker(u_n, _tr(chat=notice_chat, recorded=rec_notice)) as client:
+        res = await run_worker(u_n, tmp_path, "test-tier", "Keep reading.", policy=WorkerPolicy(max_turns=4, turn_budget_notice_window=2), client=client)
     seen_notice = [r["json"]["messages"] for r in rec_notice if r["path"].endswith("/chat/completions")]
     assert res.result == "done" and not any("[TURN_BUDGET_NOTICE]" in m.get("content", "") for m in seen_notice[1])
     assert any("[TURN_BUDGET_NOTICE] 2 turn(s) remaining" in m.get("content", "") for m in seen_notice[2])
@@ -149,17 +145,16 @@ async def test_turn_budget_notice_and_sliding_window_loop_guard(tmp_path: Path) 
         return chat_resp("", tool_calls=[tool_call(f"tc{idx}", "read_file", {"path": target})])
 
     u_l = "http://127.0.0.1:8004/v1"
-    async with _open_worker(u_l, _tr(chat=loop_chat, recorded=rec_loop)) as (client, ctrl):
+    async with _open_worker(u_l, _tr(chat=loop_chat, recorded=rec_loop)) as client:
         with TrajectoryWriter(traj_path) as writer:
             with pytest.raises(WorkerLoopError) as exc_loop:
-                await run_worker(u_l, tmp_path, "test-tier", "Oscillate.", policy=WorkerPolicy(loop_window=8, loop_warn_count=3, loop_abort_count=4), client=client, controller=ctrl, trajectory_writer=writer)
+                await run_worker(u_l, tmp_path, "test-tier", "Oscillate.", policy=WorkerPolicy(loop_window=8, loop_warn_count=3, loop_abort_count=4), client=client, trajectory_writer=writer)
     seen_loop = [r["json"]["messages"] for r in rec_loop if r["path"].endswith("/chat/completions")]
     assert exc_loop.value.error_kind == "loop_abort" and exc_loop.value.loop_detected is True and idx == 7
     assert any("[LOOP_WARNING]" in m.get("content", "") for m in seen_loop[5]) and read_jsonl(traj_path)[-1]["loop_detected"] is True
 
 
 async def test_split_timeouts_request_propagation_and_worker_timeout(tmp_path: Path) -> None:
-    reset_concurrency_controllers()
     pol = WorkerPolicy(client_config=ClientConfig(request_timeout_s=600.0), worker_timeout_s=None)
     assert pol.resolved_client_config("http://127.0.0.1:8005/v1").request_timeout_s == 600.0 and pol.worker_timeout_s is None
 
@@ -181,18 +176,18 @@ async def test_split_timeouts_request_propagation_and_worker_timeout(tmp_path: P
         return chat_resp("too late")
 
     u_slow = "http://127.0.0.1:8005/v1"
-    async with _open_worker(u_slow, httpx.MockTransport(slow_handler)) as (client, ctrl):
+    async with _open_worker(u_slow, httpx.MockTransport(slow_handler)) as client:
         with pytest.raises(WorkerExecutionError) as exc_info:
-            await run_worker(u_slow, tmp_path, "test-tier", "Slow request.", policy=WorkerPolicy(worker_timeout_s=0.05), client=client, controller=ctrl)
+            await run_worker(u_slow, tmp_path, "test-tier", "Slow request.", policy=WorkerPolicy(worker_timeout_s=0.05), client=client)
     assert exc_info.value.error_kind == "worker_timeout"
 
     def timeout_chat(req: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("slow", request=req)
 
     u_to = "http://127.0.0.1:8152/v1"
-    async with _open_worker(u_to, _tr(chat=timeout_chat), transport_max_retries=0) as (client, ctrl):
+    async with _open_worker(u_to, _tr(chat=timeout_chat), transport_max_retries=0) as client:
         with pytest.raises(WorkerExecutionError) as exc_to:
-            await run_worker(u_to, tmp_path, "test-tier", "hit timeout", policy=WorkerPolicy(worker_timeout_s=30.0), client=client, controller=ctrl)
+            await run_worker(u_to, tmp_path, "test-tier", "hit timeout", policy=WorkerPolicy(worker_timeout_s=30.0), client=client)
     assert exc_to.value.error_kind == "client_error" and isinstance(exc_to.value.__cause__, ClientTimeoutError)
 
 
@@ -202,7 +197,6 @@ async def test_run_worker_stage2_llm_compaction_override_and_trajectory(tmp_path
     ctx_pol = ContextPolicy(stage1_eff_ratio=0.30, stage2_eff_ratio=0.35, keep_recent_turns=1, stage2_keep_recent_turns=1, initial_bytes_per_token=1.0)
 
     async def _run_case(name: str, reg: ProfileRegistry, ovr: str | None, port: int) -> tuple[WorkerResult, dict[str, Any], list[dict[str, Any]]]:
-        reset_concurrency_controllers()
         traj_path, reqs, step = tmp_path / f"compaction_{name}.jsonl", [], 0
 
         def chat(req: httpx.Request) -> httpx.Response:
@@ -215,9 +209,9 @@ async def test_run_worker_stage2_llm_compaction_override_and_trajectory(tmp_path
             return chat_resp("", tool_calls=[tool_call(f"c{step}", "read_file", {"path": "big.txt"})], prompt_tokens=1000 * step, completion_tokens=20, reasoning_tokens=5) if step <= 3 else chat_resp("compaction_ok", prompt_tokens=2500, completion_tokens=15, reasoning_tokens=5)
 
         url = f"http://127.0.0.1:{port}/v1"
-        async with _open_worker(url, _tr(chat=chat, models=models_resp(16000)), reg) as (client, ctrl):
+        async with _open_worker(url, _tr(chat=chat, models=models_resp(16000)), reg) as client:
             with TrajectoryWriter(traj_path) as writer:
-                res = await run_worker(url, tmp_path, "sample-main", "Read big.txt three times then finish.", policy=WorkerPolicy(context_policy=ctx_pol, compaction_preset=ovr), client=client, controller=ctrl, trajectory_writer=writer)
+                res = await run_worker(url, tmp_path, "sample-main", "Read big.txt three times then finish.", policy=WorkerPolicy(context_policy=ctx_pol, compaction_preset=ovr), client=client, trajectory_writer=writer)
         return res, [r for r in reqs if "tools" not in r][0], read_jsonl(traj_path)
 
     reg_d = ProfileRegistry(auto_discover=False)
@@ -241,7 +235,6 @@ async def test_run_worker_stage2_llm_compaction_override_and_trajectory(tmp_path
 
 
 async def test_run_worker_compaction_preset_fail_fast_and_thinking_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    reset_concurrency_controllers()
     chat_called = False
 
     def ff_chat(_req: httpx.Request) -> httpx.Response:
@@ -250,9 +243,9 @@ async def test_run_worker_compaction_preset_fail_fast_and_thinking_cap(tmp_path:
         return chat_resp("should not run")
 
     u_ff = "http://127.0.0.1:8130/v1"
-    async with _open_worker(u_ff, _tr(chat=ff_chat), _make_registry("sample-main")) as (client, ctrl):
+    async with _open_worker(u_ff, _tr(chat=ff_chat), _make_registry("sample-main")) as client:
         with pytest.raises(WorkerExecutionError, match="nonexistent-tier") as exc_info:
-            await run_worker(u_ff, tmp_path, "sample-main", "hi", policy=WorkerPolicy(compaction_preset="nonexistent-tier"), client=client, controller=ctrl)
+            await run_worker(u_ff, tmp_path, "sample-main", "hi", policy=WorkerPolicy(compaction_preset="nonexistent-tier"), client=client)
     assert isinstance(exc_info.value.__cause__, KeyError) and chat_called is False
 
     captured_reserves: list[int | None] = []
@@ -279,8 +272,8 @@ async def test_run_worker_compaction_preset_fail_fast_and_thinking_cap(tmp_path:
             return chat_resp("", tool_calls=[tool_call(f"h{step}", "read_file", {"path": fname})], prompt_tokens=len(req.content)) if step <= 3 else chat_resp("done_capped", prompt_tokens=2000)
 
         url = f"http://127.0.0.1:{port}/v1"
-        async with _open_worker(url, _tr(chat=cap_chat, models=models_resp(200000)), reg) as (client, ctrl):
-            res = await run_worker(url, tmp_path, preset, f"Read {fname} three times.", policy=WorkerPolicy(context_policy=ctx_pol), client=client, controller=ctrl)
+        async with _open_worker(url, _tr(chat=cap_chat, models=models_resp(200000)), reg) as client:
+            res = await run_worker(url, tmp_path, preset, f"Read {fname} three times.", policy=WorkerPolicy(context_policy=ctx_pol), client=client)
         assert res.result == "done_capped"
         return [r for r in reqs if "tools" not in r]
 
@@ -328,13 +321,13 @@ async def test_worker_lifecycle_guards_and_compaction_events(tmp_path: Path) -> 
     base_tr = _tr()
     writer = TrajectoryWriter(tmp_path / "flush_guard.jsonl", flush_each_turn=False)
     try:
-        async with _open_worker(base_url, base_tr, transport_max_retries=0) as (client, ctrl):
+        async with _open_worker(base_url, base_tr, transport_max_retries=0) as client:
             async def _raw_timeout(*_a: Any, **_kw: Any) -> Any:
                 raise TimeoutError("unrelated inner timeout")
 
             client.chat = _raw_timeout  # type: ignore[method-assign]
             with pytest.raises(WorkerExecutionError) as exc_info:
-                await run_worker(base_url, tmp_path, "test-tier", "go", policy=WorkerPolicy(worker_timeout_s=10.0, trajectory_flush_each_turn=True), client=client, controller=ctrl, trajectory_writer=writer)
+                await run_worker(base_url, tmp_path, "test-tier", "go", policy=WorkerPolicy(worker_timeout_s=10.0, trajectory_flush_each_turn=True), client=client, trajectory_writer=writer)
             assert exc_info.value.error_kind == "client_error" and isinstance(exc_info.value.__cause__, TimeoutError) and writer.flush_each_turn is False
     finally:
         writer.close()
@@ -350,7 +343,7 @@ async def test_worker_lifecycle_guards_and_compaction_events(tmp_path: Path) -> 
         client = InferenceClient(ClientConfig(base_url=base_url, stream=False, transport_max_retries=0), registry=_make_registry(), transport=kbi_tr)
         try:
             with pytest.raises(KeyboardInterrupt):
-                await run_worker(base_url, tmp_path, "test-tier", "go", client=client, controller=AdaptiveConcurrencyController(base_url, transport=kbi_tr), hooks=RuntimeHooks(on_summary=lambda s: (got_summaries.append(s), order.append("on_summary"))[0]))
+                await run_worker(base_url, tmp_path, "test-tier", "go", client=client, hooks=RuntimeHooks(on_summary=lambda s: (got_summaries.append(s), order.append("on_summary"))[0]))
         finally:
             order.append("aclose")
             await orig_aclose(client)
@@ -370,8 +363,8 @@ async def test_worker_lifecycle_guards_and_compaction_events(tmp_path: Path) -> 
 
     ctx_pol = ContextPolicy(stage1_eff_ratio=0.05, stage1_relief_ratio=0.04, stage2_eff_ratio=0.06, keep_recent_turns=1, stage2_keep_recent_turns=1, initial_bytes_per_token=1.0)
     with TrajectoryWriter(tmp_path / "cmp.jsonl") as w_cmp:
-        async with _open_worker(cmp_url, _tr(chat=_cmp_chat, models=models_resp(16000, model_id="m1"))) as (cli_cmp, ctrl_cmp):
-            res = await run_worker(cmp_url, tmp_path, "test-tier", "Read big_cmp.txt three times.", policy=WorkerPolicy(context_policy=ctx_pol), client=cli_cmp, controller=ctrl_cmp, trajectory_writer=w_cmp, hooks=RuntimeHooks(on_event=events_seen.append))
+        async with _open_worker(cmp_url, _tr(chat=_cmp_chat, models=models_resp(16000, model_id="m1"))) as cli_cmp:
+            res = await run_worker(cmp_url, tmp_path, "test-tier", "Read big_cmp.txt three times.", policy=WorkerPolicy(context_policy=ctx_pol), client=cli_cmp, trajectory_writer=w_cmp, hooks=RuntimeHooks(on_event=events_seen.append))
     assert len(res.summary.turns) == 4 and res.summary.compaction_prompt_tokens >= 300 and res.summary.compaction_completion_tokens >= 50 and res.summary.compaction_reasoning_tokens >= 11
     cmp_events = [e for e in events_seen if e.get("event") == "compaction"]
     assert cmp_events and all("messages" not in e for e in cmp_events)
@@ -398,10 +391,10 @@ async def test_non_mutating_shared_writer_and_non_masking_teardown(tmp_path: Pat
     orig_record = writer.record
     writer.record = lambda event, *, flush=None: (seen_attr.append(writer.flush_each_turn), flush_flags.append(flush), orig_record(event, flush=flush))[2]  # type: ignore[method-assign]
     try:
-        async with _open_worker(base_url, _tr(chat=chat_resp("ok-done")), transport_max_retries=0) as (client, ctrl):
+        async with _open_worker(base_url, _tr(chat=chat_resp("ok-done")), transport_max_retries=0) as client:
             r1, r2 = await asyncio.gather(
-                run_worker(base_url, tmp_path, "test-tier", "p1", policy=WorkerPolicy(trajectory_flush_each_turn=True), client=client, controller=ctrl, trajectory_writer=writer),
-                run_worker(base_url, tmp_path, "test-tier", "p2", policy=WorkerPolicy(trajectory_flush_each_turn=False), client=client, controller=ctrl, trajectory_writer=writer),
+                run_worker(base_url, tmp_path, "test-tier", "p1", policy=WorkerPolicy(trajectory_flush_each_turn=True), client=client, trajectory_writer=writer),
+                run_worker(base_url, tmp_path, "test-tier", "p2", policy=WorkerPolicy(trajectory_flush_each_turn=False), client=client, trajectory_writer=writer),
             )
         assert r1.text == "ok-done" and r2.text == "ok-done" and writer.flush_each_turn is False
         assert seen_attr and all(v is False for v in seen_attr) and True in flush_flags and False in flush_flags
@@ -423,7 +416,7 @@ async def test_non_mutating_shared_writer_and_non_masking_teardown(tmp_path: Pat
     tr2, bw = _tr(chat=chat_resp("still-ok")), _BoomWriter(tmp_path / "boom_end.jsonl", flush_each_turn=False)
     monkeypatch.setattr(worker_mod, "InferenceClient", lambda cfg, **kw: _FakeOwnedClient(cfg, transport=tr2, **kw))
     try:
-        res = await run_worker("http://127.0.0.1:8195/v1", tmp_path, "test-tier", "go", profile_registry=_make_registry(), controller=AdaptiveConcurrencyController("http://127.0.0.1:8195/v1", transport=tr2), trajectory_writer=bw, hooks=RuntimeHooks(on_event=lambda e: hook_events.append(str(e.get("event")))))
+        res = await run_worker("http://127.0.0.1:8195/v1", tmp_path, "test-tier", "go", profile_registry=_make_registry(), trajectory_writer=bw, hooks=RuntimeHooks(on_event=lambda e: hook_events.append(str(e.get("event")))))
     finally:
         bw.close()
     assert res.text == "still-ok" and "worker_end" in hook_events
@@ -471,15 +464,14 @@ async def test_worker_tools_est_zero_token_skip_and_post_commit_sat(tmp_path: Pa
     c_with_key = InferenceClient(ClientConfig(api_key="client-secret"), registry=ProfileRegistry(auto_discover=False))
     c_empty = InferenceClient(ClientConfig(api_key="EMPTY"), registry=ProfileRegistry(auto_discover=False))
     try:
-        assert _resolve_effective_api_key(api_key="arg-key", client=c_with_key, policy=pol_with_key) == "arg-key"
-        assert _resolve_effective_api_key(api_key="EMPTY", client=c_with_key, policy=pol_with_key) == "client-secret"
-        assert _resolve_effective_api_key(api_key=None, client=c_empty, policy=pol_with_key) == "pol-secret"
-        assert _resolve_effective_api_key(api_key="EMPTY", client=c_empty, policy=WorkerPolicy()) is None
+        assert resolve_effective_api_key(api_key="arg-key", client=c_with_key, policy=pol_with_key) == "arg-key"
+        assert resolve_effective_api_key(api_key="EMPTY", client=c_with_key, policy=pol_with_key) == "client-secret"
+        assert resolve_effective_api_key(api_key=None, client=c_empty, policy=pol_with_key) == "pol-secret"
+        assert resolve_effective_api_key(api_key="EMPTY", client=c_empty, policy=WorkerPolicy()) is None
     finally:
         await c_with_key.aclose()
         await c_empty.aclose()
 
-    reset_concurrency_controllers()
     seen_est, seen_measure, calibrate_calls = [], [], []
     orig_est, orig_measure, orig_cal = worker_mod.TokenEstimator.estimate_messages, worker_mod.TokenEstimator.measure_bytes, worker_mod.TokenEstimator.calibrate
     monkeypatch.setattr(worker_mod.TokenEstimator, "estimate_messages", lambda self, msgs, *, tools=None: (seen_est.append(tools), orig_est(self, msgs, tools=tools))[1])
@@ -488,13 +480,11 @@ async def test_worker_tools_est_zero_token_skip_and_post_commit_sat(tmp_path: Pa
 
     reg = _make_profile_registry("tier-a", max_tokens=2048, thinking_token_budget=1024)
     url_tools = "http://mock-tools-est.local/v1"
-    c_existing = get_concurrency_controller(url_tools, api_key="existing-secret")
-    async with _open_worker(url_tools, _tr(chat=chat_resp("ok", prompt_tokens=0, completion_tokens=5, reasoning_tokens=0), models=httpx.Response(200, json={"data": [{"id": "m-nolen"}]})), reg, api_key="EMPTY") as (client, _):
+    async with _open_worker(url_tools, _tr(chat=chat_resp("ok", prompt_tokens=0, completion_tokens=5, reasoning_tokens=0), models=httpx.Response(200, json={"data": [{"id": "m-nolen"}]})), reg, api_key="EMPTY") as client:
         res = await run_worker(url_tools, tmp_path, "tier-a", "hi", client=client, policy=WorkerPolicy(client_config=ClientConfig(base_url=url_tools, api_key="EMPTY")))
-        assert res.status == "ok" and c_existing._api_key == "existing-secret"
+        assert res.status == "ok"
     assert seen_est == [] and seen_measure and seen_measure[0] and calibrate_calls == []
 
-    reset_concurrency_controllers()
     treg = ToolRegistry(permission_mode="read_only")
 
     async def _hang() -> str:
@@ -503,10 +493,10 @@ async def test_worker_tools_est_zero_token_skip_and_post_commit_sat(tmp_path: Pa
 
     treg.register(ToolSpec(name="hang_tool", description="h", parameters={"type": "object", "properties": {}, "additionalProperties": False}, handler=_hang, allowed_modes=frozenset({"read_only"})))
     url_sat = "http://mock-sat.local/v1"
-    async with _open_worker(url_sat, _tr(chat=chat_resp("", tool_calls=[tool_call("call_1", "hang_tool", {})], prompt_tokens=50, completion_tokens=1100, reasoning_tokens=1024), models=models_resp(16384, model_id="m")), reg, api_key="secret-xyz") as (client, _):
+    async with _open_worker(url_sat, _tr(chat=chat_resp("", tool_calls=[tool_call("call_1", "hang_tool", {})], prompt_tokens=50, completion_tokens=1100, reasoning_tokens=1024), models=models_resp(16384, model_id="m")), reg, api_key="secret-xyz") as client:
         with pytest.raises(WorkerExecutionError) as exc:
             await run_worker(url_sat, tmp_path, "tier-a", "go", registry=treg, client=client, policy=WorkerPolicy(worker_timeout_s=0.15))
-        assert exc.value.summary.budget_saturation_count == 0 and get_concurrency_controller(url_sat)._api_key == "secret-xyz"
+        assert exc.value.summary.budget_saturation_count == 0
 
 
 async def test_worker_finish_unwrapped_after_fenced_json_retry(tmp_path: Path) -> None:
@@ -592,13 +582,13 @@ async def test_instructions_sanitize_finish_closure_and_frozen_resume_prefix(tmp
     recorded, traj_path, hook_events = [], tmp_path / "t.jsonl", []
     tr = _tr(chat=[chat_resp("", tool_calls=[tool_call("f1", "finish", {"result": {"ok": True}}), tool_call("t_after", "read_file", {"path": "AGENTS.md"})]), chat_resp("follow-up-ok")], models=models_resp(131072, model_id="mock"), recorded=recorded)
     url = "http://127.0.0.1:8781/v1"
-    async with _open_worker(url, tr, _make_profile_registry("p-test", reasoning_effort=None, thinking_token_budget=1024, max_tokens=2048)) as (client, ctrl):
+    async with _open_worker(url, tr, _make_profile_registry("p-test", reasoning_effort=None, thinking_token_budget=1024, max_tokens=2048)) as client:
         with TrajectoryWriter(traj_path) as writer:
-            r1 = await run_worker(url, ws, "p-test", "initial", json_schema={"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}, client=client, controller=ctrl, trajectory_writer=writer, hooks=RuntimeHooks(on_event=hook_events.append, load_project_instructions=True))
+            r1 = await run_worker(url, ws, "p-test", "initial", json_schema={"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}, client=client, trajectory_writer=writer, hooks=RuntimeHooks(on_event=hook_events.append, load_project_instructions=True))
         seen_reqs = [r["json"] for r in recorded if r["path"].endswith("/chat/completions")]
         assert "RULE_A" in seen_reqs[0]["messages"][0]["content"] and [m.get("tool_call_id") for m in r1.messages if m.get("role") == "tool"] == ["f1", "t_after"]
         (ws / "AGENTS.md").write_text("MUTATED_RULE", encoding="utf-8", newline="\n")
-        r2 = await run_worker(url, ws, "p-test", "follow-up", client=client, controller=ctrl, hooks=RuntimeHooks(load_project_instructions=True), initial_messages=r1.messages)
+        r2 = await run_worker(url, ws, "p-test", "follow-up", client=client, hooks=RuntimeHooks(load_project_instructions=True), initial_messages=r1.messages)
         seen_reqs = [r["json"] for r in recorded if r["path"].endswith("/chat/completions")]
         assert r2.text == "follow-up-ok" and seen_reqs[1]["messages"][0]["content"] == seen_reqs[0]["messages"][0]["content"] and "MUTATED_RULE" not in seen_reqs[1]["messages"][0]["content"]
     assert all("messages" not in e for e in read_jsonl(traj_path)) and any("messages" in ev for ev in hook_events)

@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import tarfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -17,13 +18,42 @@ from conftest import (
 )
 
 from colab_worker.ops import remote_jobs as rj_mod
-from colab_worker.ops.remote_jobs import CallbackRemoteTransport, RemoteJobRunner, extract_archive_safely, pack_workspace_snapshot
+from colab_worker.ops.remote_jobs import RemoteJobRunner, extract_archive_safely, pack_workspace_snapshot
+
+
+@dataclass(frozen=True)
+class _StubTransport:
+    """Minimal local test stub matching SshRemoteTransport's 3-method contract."""
+
+    exec_fn: Any
+    upload_fn: Any
+    download_fn: Any
+
+    async def exec_remote(self, cmd: str) -> tuple[int, str, str]:
+        res = self.exec_fn(cmd)
+        if asyncio.iscoroutine(res):
+            return await res
+        return res
+
+    async def upload_file(self, local_path: Path, remote_path: str) -> None:
+        res = self.upload_fn(local_path, remote_path)
+        if asyncio.iscoroutine(res):
+            await res
+
+    async def download_file(self, remote_path: str, local_path: Path) -> None:
+        res = self.download_fn(remote_path, local_path)
+        if asyncio.iscoroutine(res):
+            await res
 
 
 def test_remote_jobs_public_surface_and_basic_snapshot(tmp_path: Path) -> None:
     assert "export_git_patch" not in rj_mod.__all__
     assert "_is_within_root" not in rj_mod.__all__
     assert not hasattr(rj_mod, "export_git_patch")
+    assert not hasattr(rj_mod, "RemoteTransport")
+    assert not hasattr(rj_mod, "CallbackRemoteTransport")
+    assert not hasattr(RemoteJobRunner, "wait_and_pull")
+    assert "RemoteCancelResult" in rj_mod.__all__
     snap_src = tmp_path / "snap_src"
     snap_src.mkdir()
     (snap_src / "hello.txt").write_text("hi\n", encoding="utf-8")
@@ -115,13 +145,13 @@ def test_snapshot_subdir_containment_case_insensitive_excludes_and_junctions(
             _remove_win_junction(g_junc)
 
 
-async def test_remote_job_runner_dir_guard_credentials_and_plan_a_resume(tmp_path: Path) -> None:
+async def test_remote_job_runner_dir_guard_bundle_launch_and_plan_a_resume(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     init_git_repo(ws)
     snap = tmp_path / "snap.tar.gz"
     pack_workspace_snapshot(ws, snap)
 
-    dummy_t = CallbackRemoteTransport(lambda _c: (0, "", ""), lambda _l, _r: None, lambda _r, _l: None)
+    dummy_t = _StubTransport(lambda _c: (0, "", ""), lambda _l, _r: None, lambda _r, _l: None)
     runner_root = RemoteJobRunner(dummy_t, remote_run_root="/")
     assert runner_root.remote_job_dir("job1") == "/job1"
     for bad_id in ("", ".", "..", "a/b", "a\\b", "a\x00b"):
@@ -130,48 +160,61 @@ async def test_remote_job_runner_dir_guard_credentials_and_plan_a_resume(tmp_pat
 
     commands: list[str] = []
     uploads: list[str] = []
+    bundle_members: list[str] = []
     remote_alive = {"dir": False}
-    refreshed = {"count": 0}
-    now = [0.0]
 
     def exec_fn(cmd: str) -> tuple[int, str, str]:
         commands.append(cmd)
         if "--git-dir=" in cmd and "rev-parse" in cmd:
             return 0, ("PRESENT\n" if remote_alive["dir"] else "MISSING\n"), ""
+        if "kill -0" in cmd and "kill -TERM" in cmd:
+            return 0, "SIGNALED\n", ""
         if "kill -0" in cmd:
             return 0, "DEAD\n", ""
-        if cmd.startswith("cat ") and cmd.endswith("job.pid"):
-            return 0, "4242\n", ""
         return 0, "", ""
 
-    transport = CallbackRemoteTransport(
+    def upload_fn(local_p: Path, remote_p: str) -> None:
+        uploads.append(remote_p)
+        if remote_p.endswith("/.bundle.tar"):
+            # Verify raw POSIX USTAR magic (tarfile.open in read mode does not populate format).
+            header = local_p.read_bytes()[:512]
+            assert header[257:263] == b"ustar\x00"
+            with tarfile.open(local_p, "r:") as tf:
+                bundle_members[:] = tf.getnames()
+
+    transport = _StubTransport(
         exec_fn=exec_fn,
-        upload_fn=lambda _l, r: uploads.append(r),
+        upload_fn=upload_fn,
         download_fn=lambda _r, local_p: local_p.write_bytes(snap.read_bytes()),
     )
     runner = RemoteJobRunner(
         transport,
         remote_run_root="/tmp/cw_remote",
-        token_refresh_interval_s=2400.0,
-        refresh_token_fn=lambda: refreshed.__setitem__("count", refreshed["count"] + 1),
-        clock_fn=lambda: now[0],
+        remote_python="/opt/venv/bin/python",
     )
-    assert await runner.maybe_refresh_token() is False
-    now[0] = 2401.0
-    assert await runner.maybe_refresh_token() is True and refreshed["count"] == 1
 
     jdir = await runner.launch_job(
         job_id="rj1", job_spec={"job_id": "rj1", "prompt": "with 'quotes' & 中文"},
         target_root=ws, upload_snapshot=True,
     )
     assert jdir == "/tmp/cw_remote/rj1"
-    for suffix in ("/job_spec.json", "/remote_entry.py", "/snapshot.tar.gz"):
-        assert any(u.endswith(suffix) for u in uploads)
-    launch_cmd = [c for c in commands if "--detach" in c][0]
+    # Keyless 2-RPC launch: 1 bundle upload + 1 fused exec_remote
+    assert uploads == ["/tmp/cw_remote/rj1/.bundle.tar"]
+    assert set(bundle_members) == {"job_spec.json", "remote_entry.py", "snapshot.tar.gz"}
+    assert ".api_key" not in bundle_members
+    assert len(commands) == 1
+    launch_cmd = commands[0]
+    assert "chmod 700" in launch_cmd
+    assert "rm -f" in launch_cmd and ".api_key" in launch_cmd
+    assert "tar -xf" in launch_cmd and "-C" in launch_cmd and ".bundle.tar" in launch_cmd
+    assert "/opt/venv/bin/python" in launch_cmd and "--detach" in launch_cmd
     assert "中文" not in launch_cmd and "quotes" not in launch_cmd and "nohup" not in launch_cmd
 
-    assert await runner.cancel_job("rj1") is True
-    assert any("kill -TERM -4242" in c for c in commands) and not any("pkill" in c for c in commands)
+    # 1-RPC tri-state cancel
+    commands.clear()
+    assert await runner.cancel_job("rj1") == "SIGNALED"
+    assert len(commands) == 1
+    assert "kill -TERM -" in commands[0] and "pkill" not in commands[0]
 
     local_job = tmp_path / "local_rj1"
     write_json(local_job / "messages.json", [])
@@ -181,13 +224,15 @@ async def test_remote_job_runner_dir_guard_credentials_and_plan_a_resume(tmp_pat
         await runner.prepare_resume(job_id="rj1", job_spec={"job_id": "rj1"}, target_root=ws, local_job_dir=local_job, permission_mode="coding")
 
     uploads.clear()
+    bundle_members.clear()
     await runner.prepare_resume(job_id="rj1", job_spec={"job_id": "rj1"}, target_root=ws, local_job_dir=local_job, permission_mode="read_only")
-    assert any(u.endswith("/snapshot.tar.gz") for u in uploads)
+    assert "snapshot.tar.gz" in bundle_members and "messages.json" in bundle_members
 
     remote_alive["dir"] = True
     uploads.clear()
+    bundle_members.clear()
     await runner.prepare_resume(job_id="rj1", job_spec={"job_id": "rj1"}, target_root=ws, local_job_dir=local_job, permission_mode="coding")
-    assert not any(u.endswith("/snapshot.tar.gz") for u in uploads) and any(u.endswith("/messages.json") for u in uploads)
+    assert "snapshot.tar.gz" not in bundle_members and "messages.json" in bundle_members
 
 
 async def test_remote_job_runner_api_key_isolation_and_unknown_liveness() -> None:
@@ -203,27 +248,33 @@ async def test_remote_job_runner_api_key_isolation_and_unknown_liveness() -> Non
 
     def upload_fn(local_p: Path, remote_p: str) -> None:
         uploaded_paths.append(remote_p)
-        if remote_p.endswith("/job_spec.json"):
-            uploaded_specs.append(json.loads(local_p.read_text(encoding="utf-8")))
+        if remote_p.endswith("/.bundle.tar"):
+            with tarfile.open(local_p, "r:") as tf:
+                assert ".api_key" not in tf.getnames()
+                spec_f = tf.extractfile("job_spec.json")
+                assert spec_f is not None
+                uploaded_specs.append(json.loads(spec_f.read().decode("utf-8")))
 
     runner = RemoteJobRunner(
-        CallbackRemoteTransport(exec_fn=exec_fn, upload_fn=upload_fn, download_fn=lambda _r, _l: None),
+        _StubTransport(exec_fn=exec_fn, upload_fn=upload_fn, download_fn=lambda _r, _l: None),
         remote_run_root="/tmp/cw_r",
     )
     await runner.launch_job(job_id="k1", job_spec={"job_id": "k1", "api_key": "tok-xyz"}, upload_snapshot=False)
     assert "api_key" not in uploaded_specs[-1]
-    assert any(p.endswith("/.api_key") for p in uploaded_paths)
-    assert any("mkdir -p -m 700" in c and "chmod 700" in c for c in commands)
+    assert uploaded_paths == ["/tmp/cw_r/k1/.bundle.tar", "/tmp/cw_r/k1/.api_key"]
+    assert any("chmod 700" in c for c in commands)
 
     uploaded_paths.clear()
+    commands.clear()
     await runner.launch_job(job_id="k1", job_spec={"job_id": "k1"}, upload_snapshot=False)
-    assert not any(p.endswith("/.api_key") for p in uploaded_paths)
+    assert uploaded_paths == ["/tmp/cw_r/k1/.bundle.tar"]
     assert any("rm -f" in c and ".api_key" in c for c in commands)
 
     assert await runner.liveness("k1") == "UNKNOWN"
+    assert await runner.cancel_job("k1") == "UNKNOWN"
 
     r_exists = RemoteJobRunner(
-        CallbackRemoteTransport(lambda _c: (0, "EXISTS\n", ""), lambda _l, _r: None, lambda _r, _l: None)
+        _StubTransport(lambda _c: (0, "EXISTS\n", ""), lambda _l, _r: None, lambda _r, _l: None)
     )
     assert await r_exists._remote_path_state("/tmp/x") == "UNKNOWN"
 
@@ -234,7 +285,7 @@ async def test_remote_job_runner_api_key_isolation_and_unknown_liveness() -> Non
             raise RuntimeError("upload timeout after write")
 
     r_key = RemoteJobRunner(
-        CallbackRemoteTransport(
+        _StubTransport(
             lambda cmd: (rm_cmds.append(cmd) if "rm -f" in cmd else None, (0, "", ""))[1],
             _upload_boom,
             lambda _r, _l: None,
@@ -242,10 +293,10 @@ async def test_remote_job_runner_api_key_isolation_and_unknown_liveness() -> Non
     )
     with pytest.raises(RuntimeError, match="upload timeout"):
         await r_key.launch_job(job_id="k1", job_spec={"api_key": "secret-tok"}, upload_snapshot=False)
-    assert any(".api_key" in c for c in rm_cmds)
+    assert any(".api_key" in c and ".bundle.tar" in c for c in rm_cmds)
 
 
-async def test_remote_job_runner_launch_order_rollback_and_cancel_guards(
+async def test_remote_job_runner_launch_order_rollback_and_cancel_tristate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = tmp_path / "repo"
@@ -264,7 +315,7 @@ async def test_remote_job_runner_launch_order_rollback_and_cancel_guards(
         return 0, "", ""
 
     runner = RemoteJobRunner(
-        CallbackRemoteTransport(_t_exec, lambda _l, r: ops_order.append(f"up:{r.rsplit('/', 1)[-1]}"), lambda _r, _l: None),
+        _StubTransport(_t_exec, lambda _l, r: ops_order.append(f"up:{r.rsplit('/', 1)[-1]}"), lambda _r, _l: None),
         remote_run_root="/tmp/cw_w3",
     )
     with pytest.raises(RuntimeError, match="Unable to determine"):
@@ -284,7 +335,7 @@ async def test_remote_job_runner_launch_order_rollback_and_cancel_guards(
         job_id="j_ok", job_spec={"job_id": "j_ok", "api_key": "secret"},
         target_root=repo, upload_snapshot=True,
     )
-    assert [o for o in ops_order if o.startswith("up:")][-1] == "up:.api_key"
+    assert [o for o in ops_order if o.startswith("up:")] == ["up:.bundle.tar", "up:.api_key"]
     assert any("rm -f" in c and "result.json" in c and "artifacts_pull.tar.gz" in c for c in launched_cmds)
     launch_cmd = [c for c in launched_cmds if "--detach" in c][0]
     assert "setsid" not in launch_cmd and "nohup" not in launch_cmd
@@ -299,15 +350,10 @@ async def test_remote_job_runner_launch_order_rollback_and_cancel_guards(
         )
     assert any("rm -f" in c and ".api_key" in c for c in launched_cmds)
 
-    cmds: list[str] = []
-
-    async def _exec_leading_zero(cmd: str) -> tuple[int, str, str]:
-        cmds.append(cmd)
-        return (0, "00123\n", "") if cmd.startswith("cat ") else (0, "", "")
-
-    runner_lz = RemoteJobRunner(CallbackRemoteTransport(_exec_leading_zero, lambda _l, _r: None, lambda _r, _l: None))
-    assert await runner_lz.cancel_job("lz1") is False
-    assert not any("kill -TERM" in c for c in cmds)
+    # Tri-state cancel parsing
+    for out_tok, expected in (("SIGNALED\n", "SIGNALED"), ("ALREADY_DEAD\n", "ALREADY_DEAD"), ("UNKNOWN\n", "UNKNOWN"), ("WEIRD\n", "UNKNOWN")):
+        r_tok = RemoteJobRunner(_StubTransport(lambda _c, tok=out_tok: (0, tok, ""), lambda _l, _r: None, lambda _r, _l: None))
+        assert await r_tok.cancel_job("c1") == expected
 
     cancel_called = 0
 
@@ -316,29 +362,38 @@ async def test_remote_job_runner_launch_order_rollback_and_cancel_guards(
             raise asyncio.CancelledError()
         return 0, "", ""
 
-    async def _fake_cancel(_jid: str) -> bool:
+    async def _fake_cancel(_jid: str) -> str:
         nonlocal cancel_called
         cancel_called += 1
-        return True
+        return "SIGNALED"
 
-    runner_rb = RemoteJobRunner(CallbackRemoteTransport(_exec_cancel_mid_launch, lambda _l, _r: None, lambda _r, _l: None))
+    runner_rb = RemoteJobRunner(_StubTransport(_exec_cancel_mid_launch, lambda _l, _r: None, lambda _r, _l: None))
     monkeypatch.setattr(runner_rb, "cancel_job", _fake_cancel)
     with pytest.raises(asyncio.CancelledError):
         await runner_rb.launch_job(job_id="rb1", job_spec={"job_id": "rb1", "preset": "p"}, target_root=None, upload_snapshot=False)
     assert cancel_called == 1
 
 
-async def test_remote_job_runner_posix_liveness_probe(tmp_path: Path) -> None:
+async def test_remote_job_runner_posix_liveness_and_cancel_scripts(tmp_path: Path) -> None:
     bash_bin = require_bash()
     env = bash_env()
     captured_probe: list[str] = []
-    r_probe = RemoteJobRunner(
-        CallbackRemoteTransport(lambda c: (captured_probe.append(c), (0, "DEAD\n", ""))[1], lambda _l, _r: None, lambda _r, _l: None)
-    )
-    assert await r_probe.liveness("p1") == "DEAD"
+    captured_cancel: list[str] = []
 
-    syn = subprocess.run([bash_bin, "-n", "-c", captured_probe[0]], env=env, capture_output=True, text=True, check=False)
-    assert syn.returncode == 0, syn.stderr
+    def _capture(cmd: str) -> tuple[int, str, str]:
+        if "SIGNALED" in cmd:
+            captured_cancel.append(cmd)
+            return 0, "ALREADY_DEAD\n", ""
+        captured_probe.append(cmd)
+        return 0, "DEAD\n", ""
+
+    r_probe = RemoteJobRunner(_StubTransport(_capture, lambda _l, _r: None, lambda _r, _l: None))
+    assert await r_probe.liveness("p1") == "DEAD"
+    assert await r_probe.cancel_job("p1") == "ALREADY_DEAD"
+
+    for script in (captured_probe[0], captured_cancel[0]):
+        syn = subprocess.run([bash_bin, "-n", "-c", script], env=env, capture_output=True, text=True, check=False)
+        assert syn.returncode == 0, syn.stderr
 
     start_idx = captured_probe[0].index('case "$stat_line" in ')
     end_idx = captured_probe[0].index("esac;", start_idx) + len("esac;")
@@ -370,100 +425,6 @@ async def test_remote_job_runner_posix_liveness_probe(tmp_path: Path) -> None:
     assert pid_res.stdout.splitlines() == ["UNKNOWN", "RC=0"] * 4
 
 
-async def test_remote_job_runner_single_flight_token_refresh() -> None:
-    refresh_calls = 0
-    clock = [0.0]
-
-    async def _slow_refresh() -> None:
-        nonlocal refresh_calls
-        refresh_calls += 1
-        await asyncio.sleep(0.03)
-
-    runner_fast = RemoteJobRunner(
-        CallbackRemoteTransport(lambda _c: (0, "", ""), lambda _l, _r: None, lambda _r, _l: None),
-        remote_run_root="/tmp/cw_w3", token_refresh_interval_s=100.0,
-        refresh_token_fn=_slow_refresh, clock_fn=lambda: clock[0],
-    )
-    clock[0] = 150.0
-    r1, r2, r3 = await asyncio.gather(
-        runner_fast.maybe_refresh_token(),
-        runner_fast.maybe_refresh_token(),
-        runner_fast.maybe_refresh_token(),
-    )
-    assert refresh_calls == 1
-    assert [r1, r2, r3].count(True) == 1
-
-    now_box = [1000.0]
-    rf_calls = 0
-    mode_box = ["fail"]
-    entered = asyncio.Event()
-    release = asyncio.Event()
-
-    async def _refresh_fn() -> None:
-        nonlocal rf_calls
-        rf_calls += 1
-        entered.set()
-        await release.wait()
-        if mode_box[0] == "fail":
-            raise RuntimeError("refresh boom")
-
-    runner_rf = RemoteJobRunner(
-        CallbackRemoteTransport(lambda _c: (0, "", ""), lambda _l, _r: None, lambda _r, _l: None),
-        token_refresh_interval_s=10.0,
-        refresh_token_fn=_refresh_fn,
-        clock_fn=lambda: now_box[0],
-    )
-    now_box[0] = 2000.0
-
-    # (a) Leader RuntimeError propagates to BOTH leader and single-loop waiter.
-    t_leader = asyncio.create_task(runner_rf.maybe_refresh_token())
-    await entered.wait()
-    t_waiter = asyncio.create_task(runner_rf.maybe_refresh_token())
-    await asyncio.sleep(0)
-    release.set()
-    res_pair = await asyncio.gather(t_leader, t_waiter, return_exceptions=True)
-    assert isinstance(res_pair[0], RuntimeError) and "refresh boom" in str(res_pair[0])
-    assert isinstance(res_pair[1], RuntimeError) and "refresh boom" in str(res_pair[1])
-    assert rf_calls == 1 and runner_rf._refresh_inflight is None
-
-    # (a2) Zero-waiter failure clears inflight without unretrieved future exception.
-    entered, release = asyncio.Event(), asyncio.Event()
-    t_solo = asyncio.create_task(runner_rf.maybe_refresh_token())
-    await entered.wait()
-    release.set()
-    with pytest.raises(RuntimeError, match="refresh boom"):
-        await t_solo
-    assert rf_calls == 2 and runner_rf._refresh_inflight is None
-
-    # (b) Leader cancellation cancels waiter cleanly and clears inflight.
-    entered, release = asyncio.Event(), asyncio.Event()
-    mode_box[0] = "ok"
-    t_leader2 = asyncio.create_task(runner_rf.maybe_refresh_token())
-    await entered.wait()
-    t_waiter2 = asyncio.create_task(runner_rf.maybe_refresh_token())
-    await asyncio.sleep(0)
-    t_leader2.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await t_leader2
-    with pytest.raises(asyncio.CancelledError):
-        await t_waiter2
-    assert runner_rf._refresh_inflight is None
-
-    # (c) Waiter cancellation via asyncio.shield does NOT abort leader.
-    entered, release = asyncio.Event(), asyncio.Event()
-    t_leader3 = asyncio.create_task(runner_rf.maybe_refresh_token())
-    await entered.wait()
-    t_waiter3 = asyncio.create_task(runner_rf.maybe_refresh_token())
-    await asyncio.sleep(0)
-    t_waiter3.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await t_waiter3
-    assert not t_leader3.done()
-    release.set()
-    assert await t_leader3 is True
-    assert runner_rf._refresh_inflight is None
-
-
 async def test_snapshot_clean_git_env_and_remote_dir_exists_tristate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -485,7 +446,7 @@ async def test_snapshot_clean_git_env_and_remote_dir_exists_tristate(
         return responses.pop(0)
 
     runner = RemoteJobRunner(
-        CallbackRemoteTransport(_exec, lambda _l, _r: None, lambda _r, _l: None),
+        _StubTransport(_exec, lambda _l, _r: None, lambda _r, _l: None),
         remote_run_root="/tmp/cw",
     )
     assert await runner.remote_dir_exists("job_a") is False

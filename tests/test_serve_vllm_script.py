@@ -46,10 +46,10 @@ def test_server_scripts_lf_syntax_and_hatchling_two_file_layout() -> None:
         if p.is_file()
     )
     assert bundled_files == [
-        "profiles/qwen4-35b-a3b/a100-40g.env",
-        "profiles/qwen4-35b-a3b/g4-96g.env",
-        "profiles/qwen4-35b-a3b/h100-80g.env",
         "profiles/qwen4-35b-a3b/presets.json",
+        "profiles/qwen4-35b-a3b/sm120-96g.env",
+        "profiles/qwen4-35b-a3b/sm80-40g.env",
+        "profiles/qwen4-35b-a3b/sm90-80g.env",
         "server/cache_sync.sh",
         "server/serve_vllm.sh",
     ]
@@ -76,10 +76,10 @@ def test_serve_vllm_gpu_routing_and_build_vllm_cmd(tmp_path: Path) -> None:
     fake_smi.chmod(0o755)
 
     route_cases = (
-        ("97887, 12.0", 0, "g4-96g.env"),
-        ("81559, 9.0", 0, "h100-80g.env"),
-        ("40960, 8.0", 0, "a100-40g.env"),
-        ("81920, 8.0", 0, "a100-40g.env"),
+        ("97887, 12.0", 0, "sm120-96g.env"),
+        ("81559, 9.0", 0, "sm90-80g.env"),
+        ("40960, 8.0", 0, "sm80-40g.env"),
+        ("81920, 8.0", 0, "sm80-40g.env"),
         ("15360, 7.5", 1, "Unsupported GPU"),
         ("23034, 8.9", 1, "Unsupported GPU"),
     )
@@ -296,7 +296,7 @@ def test_serve_vllm_standalone_source_under_set_u_no_side_effects(tmp_path: Path
             env=clean_env,
         )
     assert res.returncode == 0, f"stdout={res.stdout!r} stderr={res.stderr!r}"
-    assert "profiles/qwen4-35b-a3b/g4-96g.env" in res.stdout
+    assert "profiles/qwen4-35b-a3b/sm120-96g.env" in res.stdout
     assert "--host 127.0.0.1 --port 8000 --served-model-name qwen4-35b-a3b" in res.stdout
     assert "LAUNCH_RC=3" in res.stdout
 
@@ -321,7 +321,7 @@ def test_source_env_defaults_hostile_variants_and_atomicity(tmp_path: Path, scri
                 "declare -ix HOSTILE_INT_X=42",
                 'declare -r HOSTILE_RO="ro_val"',
                 'EMPTY_VAL=""',
-                "KV_PAUSE_THRESHOLD=0.72",
+                "TEST_OPT=0.72",
                 'UNEXP_CALLER="from_prof"',
                 'MODEL_ID="from_prof"',
                 "",
@@ -359,7 +359,7 @@ def test_source_env_defaults_hostile_variants_and_atomicity(tmp_path: Path, scri
             'echo "INT_X=[${HOSTILE_INT_X}] $(is_exp HOSTILE_INT_X)"; '
             'echo "RO=[${HOSTILE_RO}] $(is_exp HOSTILE_RO)"; '
             'echo "EMPTY=[${EMPTY_VAL}] $(is_exp EMPTY_VAL)"; '
-            'echo "KV=[${KV_PAUSE_THRESHOLD}] $(is_exp KV_PAUSE_THRESHOLD)"; '
+            'echo "KV=[${TEST_OPT}] $(is_exp TEST_OPT)"; '
             'echo "UNEXP=[${UNEXP_CALLER}] $(is_exp UNEXP_CALLER)"; '
             'echo "MODEL=[${MODEL_ID}] $(is_exp MODEL_ID)"; '
             'for bad in HOSTILE_ARR_X HOSTILE_ASSOC_X HOSTILE_NREF HOSTILE_NREF_X; do '

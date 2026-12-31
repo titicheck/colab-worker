@@ -14,7 +14,7 @@ Re-calibrate **only** the layers invalidated by a change; keep verified `L2` and
 | Layer | Canonical Files | Same Model, New GPU | New Model or Quantization | When Frozen |
 | :--- | :--- | :--- | :--- | :--- |
 | **L1A · Model × Quant** | `profiles/<model>/presets.json` | Reuse as-is (zero sweep) | **Calibrate** (Section 2) | Once budgets + `compaction_preset` pass |
-| **L1B · Model × GPU** | `profiles/<model>/<gpu>.env`, `server/` | **Calibrate** (Section 3) | **Calibrate** (Section 3) | Once cache + watermarks pass dual gate |
+| **L1B · Model × GPU** | `profiles/<model>/<gpu>.env`, `server/` | **Calibrate** (Section 3) | **Calibrate** (Section 3) | Once cache + serving limits pass dual gate |
 | **L2 · Hybrid Compaction** | `src/colab_worker/core/context.py` | Freeze (zero sweep) | Freeze (zero sweep) | After one-time `>1.5×` live regression (Section 4) |
 | **L3 · Guardrails** | `core/`, `server/` timeouts & caps | Freeze (zero sweep) | Freeze (zero sweep) | Generous defaults; widen only on real false kill |
 
@@ -63,15 +63,13 @@ Execute for every new `(model, GPU tier)` pair. Always bind one canonical profil
 2. Publish to the repository's GitHub Releases cache tag using an authenticated host upload or an ephemeral in-memory token (never written to disk, argv, or logs).
 3. Wipe all three local directories, pull unauthenticated over HTTPS, verify SHA-256 parity, and record cold-restart speedup.
 
-### 3.3 Dual-Gate Warm Concurrency Sweep & Burst Admission
+### 3.3 Dual-Gate Warm Concurrency Sweep
 
 1. Run full-window **two-turn** sweeps (Turn-1 cold prefill + Turn-2 warm prefix-cache hit) across increasing concurrency `N` until approaching the theoretical KV pool capacity.
-2. Enforce a **mandatory dual gate** when selecting safe concurrency (never rely on preemption count alone, because LRU prefix-cache eviction collapses throughput while `preemptions` stays `0`):
+2. Enforce a **mandatory dual gate** when selecting safe serving concurrency (never rely on preemption count alone, because LRU prefix-cache eviction collapses throughput while `preemptions` stays `0`):
    - **Gate A**: `num_preemptions_total` delta equals `0`.
    - **Gate B**: Warm Turn-2 `prefix_cache_hit_rate` and aggregate decode throughput show **no cliff/drop** relative to `N - 1`.
-3. Choose `KV_PAUSE_THRESHOLD`, `KV_RESUME_THRESHOLD`, and `WAITING_KV_GATE` to hold healthy headroom (typically ~10–12% KV) below the highest clean `N` so long multi-turn reasoning stays clear of the red zone and eviction cliff.
-4. Run a fixed-size burst-admission sweep (e.g., 20 medium prompts at varying `MAX_ADMIT_PER_WINDOW`) to pick the lowest-ramp value with zero preemptions and balanced `TTFT`.
-5. Lock all verified serving and concurrency watermark fields in `profiles/<model>/<gpu>.env`.
+3. Lock verified server deployment limits (`MAX_NUM_SEQS`, `MAX_NUM_BATCHED_TOKENS`, `GPU_MEM_UTIL`) in `profiles/<model>/<gpu>.env` with healthy KV headroom below the eviction cliff. Capacity enforcement stays purely on the server side (`serve_vllm.sh` / vLLM scheduler), not in client-side admission throttles.
 
 ## 4. L2 One-Time Architecture Regression (`core/context.py`)
 
@@ -92,8 +90,7 @@ Run **once** whenever `core/context.py` compaction logic changes—not per new m
 ## 5. L3 Guardrails, Billing & Repository Hygiene
 
 - **L3 Guardrails**: Do **not** run parameter sweeps on timeouts, retry counts, `max_turns`, loop-guard windows, bash/read/search output caps, `lazy_threshold`, or `HEALTH_TIMEOUT_S`. Keep generous fail-safe margins and widen only when real workloads expose a false kill.
-- **Explicit GPU Lifecycle Approval**: Obtain explicit user confirmation before launching or shutting down billable cloud GPUs.
-- **Mandatory Zero-Burn Shutdown Verification**: After every live session, stop all assigned runtimes, clear task-pool bindings, and verify **`Active assignments: 0`** and **`0.00/hr`** across **every** configured account (zero ghost VMs).
+- **Explicit GPU Lifecycle Verification**: Cloud GPU provisioning and teardown live outside `colab-worker`. Obtain explicit user confirmation before launching or shutting down billable cloud GPUs, and after every live session verify explicit teardown (no running assignments or lingering burn) in the provider console or tooling before closing.
 - **Zero-Leak Hygiene**: Before committing, verify pure LF line endings (`CR=0`) and scan all tracked files to guarantee zero account names, emails, personal local paths, endpoint IDs, tunnel URLs, PATs, bearer tokens, or `.scratch/` files enter Git.
 - **Single Source of Truth**: Record all raw measurements, negative results, and calibration dates in `docs/research/NN-<slug>.md`, then reference those sections from profiles and PRs instead of copying numbers.
 
@@ -103,5 +100,5 @@ Run **once** whenever `core/context.py` compaction logic changes—not per new m
 - [ ] User approval obtained before spinning up or shutting down any billable GPU.
 - [ ] Raw logs, trajectories, and negative results archived in `docs/research/NN-<slug>.md`.
 - [ ] Compile cache pushed under the full 7-dim key and verified via unauthenticated SHA-256 pull.
-- [ ] All accounts verified at `Active assignments: 0` and `0.00/hr` before closing the session.
+- [ ] Explicit cloud GPU teardown verified outside `colab-worker` before closing the session.
 - [ ] Offline `pytest -v`, `bash -n server/*.sh`, `CR=0`, and zero-leak scans pass prior to commit.

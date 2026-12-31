@@ -16,18 +16,15 @@ from conftest import chat_resp, models_resp, prom_text, read_jsonl, scripted_tra
 
 from colab_worker.core import (
     ClientConfig,
-    ConcurrencyPolicy,
     InferenceClient,
     PresetSpec,
     ProfileRegistry,
     WorkerExecutionError,
-    get_concurrency_controller,
-    reset_concurrency_controllers,
 )
 from colab_worker.core.tools import ProcessTracker, ToolRegistry, register_builtin_tools
 from colab_worker.core.tools.builtins import _ACTIVE_PROCESS_TRACKER
 from colab_worker.core.trajectory import TrajectoryWriter, TurnMetrics, WorkerSummary
-from colab_worker.core.worker import AdaptiveConcurrencyController, RuntimeHooks, WorkerPolicy, WorkerResult
+from colab_worker.core.worker import RuntimeHooks, WorkerPolicy, WorkerResult
 import colab_worker.mechanisms.dispatch as dispatch_mod
 import colab_worker.mechanisms.workflow as workflow_mod
 from colab_worker.mechanisms import (
@@ -61,20 +58,11 @@ def _finish_tool_call(call_id: str, payload: Any) -> dict[str, Any]:
     return tool_call(call_id, "finish", {"result": payload})
 
 
-async def test_dispatch_one_and_many_order_shared_controller_and_trajectory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_dispatch_one_and_many_order_and_trajectory(
+    tmp_path: Path,
 ) -> None:
-    reset_concurrency_controllers()
     base_url = "http://mock-dispatch.local/v1"
     traj_one, traj_many = tmp_path / "one.jsonl", tmp_path / "many.jsonl"
-    seen_controllers: list[int] = []
-    real_run_worker = dispatch_mod.run_worker
-
-    async def spy_run_worker(*args: Any, **kwargs: Any) -> Any:
-        seen_controllers.append(id(kwargs["controller"]))
-        return await real_run_worker(*args, **kwargs)
-
-    monkeypatch.setattr(dispatch_mod, "run_worker", spy_run_worker)
 
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/models":
@@ -84,11 +72,6 @@ async def test_dispatch_one_and_many_order_shared_controller_and_trajectory(
             await asyncio.sleep(0.03)
         return chat_resp(f"echo:{prompt}", prompt_tokens=120, completion_tokens=40, reasoning_tokens=12)
 
-    ctrl = get_concurrency_controller(
-        base_url,
-        policy=ConcurrencyPolicy(max_concurrency=4, refresh_interval_s=0.05),
-        transport=scripted_transport(metrics=prom_text(0.20, 0, 1)),
-    )
     async with InferenceClient(ClientConfig(base_url=base_url, stream=False), registry=_make_profile_registry("tier-a", "tier-b"), transport=httpx.MockTransport(handler)) as client:
         one = await dispatch_one(base_url, tmp_path, "tier-a", "single-task", client=client, trajectory_path=traj_one)
         assert one.text == "echo:single-task" and any(e.get("event") == "worker_end" for e in read_jsonl(traj_one))
@@ -101,12 +84,10 @@ async def test_dispatch_one_and_many_order_shared_controller_and_trajectory(
         assert [r.text for r in many.results] == ["echo:SLOW-first", "echo:FAST-second", "echo:third"]
         assert [r.preset for r in many.results] == ["tier-a", "tier-b", "tier-a"]
         assert many.summary["overall"]["calls"] == 3 and set(many.summary["operators"].keys()) == {"op-a", "op-b"}
-        assert len(seen_controllers) == 4 and set(seen_controllers) == {id(ctrl)}
         assert sum(1 for e in read_jsonl(traj_many) if e.get("event") == "worker_end") == 3
 
 
 async def test_dispatch_many_cancels_siblings_and_propagates_error(tmp_path: Path) -> None:
-    reset_concurrency_controllers()
     base_url = "http://mock-dispatch-err.local/v1"
     traj_path = tmp_path / "dispatch_err.jsonl"
     cancelled_flags: list[bool] = []
@@ -123,20 +104,14 @@ async def test_dispatch_many_cancels_siblings_and_propagates_error(tmp_path: Pat
             raise
         return chat_resp("unreachable")
 
-    ctrl = get_concurrency_controller(
-        base_url,
-        policy=ConcurrencyPolicy(max_concurrency=4),
-        transport=scripted_transport(metrics=prom_text(0.10, 0, 1)),
-    )
     async with InferenceClient(ClientConfig(base_url=base_url, stream=False), registry=_make_profile_registry("tier-a"), transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(WorkerExecutionError, match="400"):
-            await dispatch_many(base_url, tmp_path, [TaskSpec(prompt="HANG-1"), TaskSpec(prompt="FAIL"), TaskSpec(prompt="HANG-2")], default_preset="tier-a", client=client, controller=ctrl, trajectory_path=traj_path)
+            await dispatch_many(base_url, tmp_path, [TaskSpec(prompt="HANG-1"), TaskSpec(prompt="FAIL"), TaskSpec(prompt="HANG-2")], default_preset="tier-a", client=client, trajectory_path=traj_path)
         assert any(e.get("event") == "worker_end" and e.get("status") == "error" for e in read_jsonl(traj_path))
         assert cancelled_flags
 
 
 async def test_workflow_end_to_end_primitives_and_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    reset_concurrency_controllers()
     base_url = "http://mock-wf.local/v1"
     (tmp_path / "sample.txt").write_text("alpha needle\nbeta\ngamma needle\n", encoding="utf-8")
     traj_path = tmp_path / "wf.jsonl"
@@ -163,7 +138,7 @@ phase("setup")
 log("arg", args["tag"])
 print("hello", "workflow")
 content = await call_tool("read_file", Path="sample.txt")
-hits = await call_tool("batch_search", queries=["needle"])
+hits = await call_tool("grep", pattern="needle")
 schema_str = '{"type":"object","properties":{"label":{"type":"string"},"ok":{"type":"boolean"}},"required":["label","ok"]}'
 a = agent("struct:item", schema=schema_str, role="checker", model="mapped-alias")
 r1 = await a
@@ -178,7 +153,7 @@ result = {"ws": WORKSPACES[0], "conv_len": len(CONVERSATION_ID), "step": STEP_IN
 """
     transport = scripted_transport(chat=_chat, models=models_resp(262144))
     async with InferenceClient(ClientConfig(base_url=base_url, stream=False), registry=_make_profile_registry("preset-default", "preset-mapped", "preset-direct"), transport=transport) as client:
-        res = await run_workflow(base_url=base_url, target_root=tmp_path, default_preset="preset-default", script=script, args={"tag": "demo"}, include_batch_search_alias=True, model_map={"mapped-alias": "preset-mapped"}, client=client, trajectory_path=traj_path)
+        res = await run_workflow(base_url=base_url, target_root=tmp_path, default_preset="preset-default", script=script, args={"tag": "demo"}, model_map={"mapped-alias": "preset-mapped"}, client=client, trajectory_path=traj_path)
 
     assert res.status == "ok" and res.output == "hello workflow\n"
     assert "[phase] setup" in res.logs and "arg demo" in res.logs and "[phase] done" in res.logs
@@ -193,44 +168,21 @@ result = {"ws": WORKSPACES[0], "conv_len": len(CONVERSATION_ID), "step": STEP_IN
     assert sum(1 for e in events if e.get("event") == "worker_end") == 7
 
 
-async def test_workflow_nested_parallel_shares_single_controller(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    reset_concurrency_controllers()
+async def test_workflow_nested_parallel_preserves_order(tmp_path: Path) -> None:
     base_url = "http://mock-nested.local/v1"
-    seen_ids: list[int] = []
-    max_in_flight, cur_in_flight = 0, 0
-    real_run_worker = workflow_mod.run_worker
-
-    async def spy(*args: Any, **kwargs: Any) -> Any:
-        seen_ids.append(id(kwargs["controller"]))
-        return await real_run_worker(*args, **kwargs)
-
-    monkeypatch.setattr(workflow_mod, "run_worker", spy)
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal max_in_flight, cur_in_flight
         if request.url.path == "/v1/models":
             return models_resp(262144)
-        cur_in_flight += 1
-        max_in_flight = max(max_in_flight, cur_in_flight)
-        try:
-            await asyncio.sleep(0.03)
-            return chat_resp(json.loads(request.content.decode("utf-8"))["messages"][-1]["content"], prompt_tokens=120, completion_tokens=40, reasoning_tokens=12)
-        finally:
-            cur_in_flight -= 1
+        await asyncio.sleep(0.02)
+        return chat_resp(json.loads(request.content.decode("utf-8"))["messages"][-1]["content"], prompt_tokens=120, completion_tokens=40, reasoning_tokens=12)
 
-    ctrl = get_concurrency_controller(
-        base_url,
-        policy=ConcurrencyPolicy(max_concurrency=2, min_concurrency=1, max_admit_per_window=2, refresh_interval_s=0.02),
-        transport=scripted_transport(metrics=prom_text(0.20, 0, 1)),
-    )
     async with InferenceClient(ClientConfig(base_url=base_url, stream=False), registry=_make_profile_registry("tier-a"), transport=httpx.MockTransport(handler)) as client:
         res = await run_workflow(base_url=base_url, target_root=tmp_path, default_preset="tier-a", script='result = await parallel([1, 2], lambda outer: parallel([1, 2], lambda inner: agent(f"{outer}-{inner}")))', client=client)
     assert res.value == [["1-1", "1-2"], ["2-1", "2-2"]]
-    assert len(seen_ids) == 4 and set(seen_ids) == {id(ctrl)} and max_in_flight <= 2
 
 
 async def test_workflow_persists_trajectory_on_failure_and_budget_errors(tmp_path: Path) -> None:
-    reset_concurrency_controllers()
     base_url = "http://mock-wf-fail.local/v1"
     traj_path = tmp_path / "fail.jsonl"
 
@@ -292,7 +244,6 @@ def test_mechanisms_layer_purity_no_http_or_upper_imports() -> None:
 
 
 async def test_subprocess_cancel_isolation_budget_two_phase_and_lazy_reset(tmp_path: Path) -> None:
-    reset_concurrency_controllers()
     calls = {"n": 0}
 
     async def _factory() -> str:
@@ -369,7 +320,7 @@ async def test_dispatch_cancel_order_ctx_flush_kbi_parallel_and_usage_sink(
 
     writer = TrajectoryWriter(tmp_path / "borrow_ctx.jsonl", flush_each_turn=False)
     try:
-        async with dispatch_mod.mechanism_context("http://mock-w4-ctx.local/v1", policy=WorkerPolicy(trajectory_flush_each_turn=True), trajectory_writer=writer):
+        async with dispatch_mod.mechanism_context(policy=WorkerPolicy(trajectory_flush_each_turn=True), trajectory_writer=writer):
             assert writer.flush_each_turn is False
             writer.record({"event": "per_call_flush"}, flush=True)
             assert "per_call_flush" in (tmp_path / "borrow_ctx.jsonl").read_text(encoding="utf-8")
@@ -463,31 +414,14 @@ async def test_workflow_summarize_once_non_masking_end_and_reject_worktree(
             await run_workflow(script="agent('go', workspace='worktree')", base_url="http://mock-w3-ws.local/v1", target_root=tmp_path, default_preset="tier-a", client=cli)
 
 
-async def test_api_key_propagation_empty_wall_and_runtime_hooks(tmp_path: Path) -> None:
-    reset_concurrency_controllers()
+async def test_runtime_hooks_across_mechanisms(tmp_path: Path) -> None:
     reg = _make_profile_registry("tier-a", max_tokens=1024)
     transport = scripted_transport(models=models_resp(8192, model_id="m"), metrics=httpx.Response(404))
-
-    for url, tok in (("http://mock-w3-d1.local/v1", "tok-d1"), ("http://mock-w3-d2.local/v1", "tok-d2"), ("http://mock-w3-wf.local/v1", "tok-wf")):
-        async with InferenceClient(ClientConfig(base_url=url, api_key=tok, stream=False), registry=reg, transport=transport) as c:
-            if "d1" in url:
-                await dispatch_one(url, tmp_path, "tier-a", "hi", client=c)
-                assert get_concurrency_controller(url)._api_key == "tok-d1"
-                await dispatch_one(url, tmp_path, "tier-a", "hi", client=c, api_key="EMPTY")
-                assert get_concurrency_controller(url)._api_key == "tok-d1"
-            elif "d2" in url:
-                await dispatch_many(url, tmp_path, [TaskSpec(prompt="hi")], default_preset="tier-a", client=c)
-                assert get_concurrency_controller(url)._api_key == "tok-d2"
-            else:
-                await run_workflow(script="result = 'ok'", base_url=url, target_root=tmp_path, default_preset="tier-a", client=c)
-                assert get_concurrency_controller(url)._api_key == "tok-wf"
-
     events: list[dict[str, Any]] = []
-    ctrl = AdaptiveConcurrencyController("http://127.0.0.1:8783/v1", transport=transport)
     hooks = RuntimeHooks(on_event=events.append, load_project_instructions=False)
     async with InferenceClient(ClientConfig(base_url="http://127.0.0.1:8783/v1", stream=False), registry=reg, transport=transport) as client:
-        dr = await dispatch_many("http://127.0.0.1:8783/v1", tmp_path, [TaskSpec(prompt="t1"), TaskSpec(prompt="t2")], default_preset="tier-a", client=client, controller=ctrl, hooks=hooks)
-        wr = await run_workflow(base_url="http://127.0.0.1:8783/v1", target_root=tmp_path, default_preset="tier-a", script="result = await agent('wf-task')", client=client, controller=ctrl, hooks=hooks)
+        dr = await dispatch_many("http://127.0.0.1:8783/v1", tmp_path, [TaskSpec(prompt="t1"), TaskSpec(prompt="t2")], default_preset="tier-a", client=client, hooks=hooks)
+        wr = await run_workflow(base_url="http://127.0.0.1:8783/v1", target_root=tmp_path, default_preset="tier-a", script="result = await agent('wf-task')", client=client, hooks=hooks)
         assert len(dr.results) == 2 and wr.value == "ok"
     assert sum(1 for e in events if e.get("event") == "turn") == 3
 
@@ -507,8 +441,8 @@ async def test_mechanism_context_close_error_and_workflow_removed_callbacks(
 
     monkeypatch.setattr(TrajectoryWriter, "close", _boom_close)
     with pytest.raises(RuntimeError, match="primary failure"):
-        async with dispatch_mod.mechanism_context("http://127.0.0.1:8799/v1", trajectory_path=tmp_path / "t1.jsonl"):
+        async with dispatch_mod.mechanism_context(trajectory_path=tmp_path / "t1.jsonl"):
             raise RuntimeError("primary failure")
     with pytest.raises(OSError, match="disk full on close"):
-        async with dispatch_mod.mechanism_context("http://127.0.0.1:8799/v1", trajectory_path=tmp_path / "t2.jsonl"):
+        async with dispatch_mod.mechanism_context(trajectory_path=tmp_path / "t2.jsonl"):
             pass

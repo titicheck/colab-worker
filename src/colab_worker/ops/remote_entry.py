@@ -387,7 +387,7 @@ def _build_clean_git_env(base_env: Mapping[str, str] | None = None) -> dict[str,
     return env
 
 
-def _run_git_text(
+def run_git_text(
     ws: Path,
     args: Sequence[str],
     *,
@@ -429,7 +429,7 @@ def _git_local_head_sha(ws: Path) -> str | None:
     dot_git = ws / ".git"
     if _is_link_or_reparse(dot_git) or not dot_git.exists():
         return None
-    proc = _run_git_text(ws, [f"--git-dir={dot_git}", "rev-parse", "--verify", "--quiet", "HEAD"])
+    proc = run_git_text(ws, [f"--git-dir={dot_git}", "rev-parse", "--verify", "--quiet", "HEAD"])
     if proc.returncode != 0:
         return None
     sha = proc.stdout.strip()
@@ -465,7 +465,7 @@ def export_git_patch(
 
     git_env = _build_clean_git_env()
 
-    status_proc = _run_git_text(
+    status_proc = run_git_text(
         ws,
         ["-c", "color.ui=never", "status", "--porcelain", "--untracked-files=normal"],
         env=git_env,
@@ -693,7 +693,7 @@ def _init_baseline(ws: Path, job_dir: Path) -> str:
     head_sha = _git_local_head_sha(ws)
     stored_base = base_file.read_text(encoding="utf-8").strip() if base_file.is_file() else ""
     if head_sha is not None and stored_base and stored_base.upper() != "HEAD":
-        verify = _run_git_text(
+        verify = run_git_text(
             ws,
             [
                 f"--git-dir={ws / '.git'}",
@@ -730,13 +730,13 @@ def _init_baseline(ws: Path, job_dir: Path) -> str:
     snap = job_dir / "snapshot.tar.gz"
     if snap.is_file():
         extract_archive_safely(snap, ws)
-    init_proc = _run_git_text(ws, ["init", "-q"])
+    init_proc = run_git_text(ws, ["init", "-q"])
     if init_proc.returncode != 0:
         raise RuntimeError(f"git init failed: {init_proc.stderr.strip()}")
-    add_proc = _run_git_text(ws, ["add", "-A", "-f"])
+    add_proc = run_git_text(ws, ["add", "-A", "-f"])
     if add_proc.returncode != 0:
         raise RuntimeError(f"git add -A -f failed: {add_proc.stderr.strip()}")
-    commit = _run_git_text(
+    commit = run_git_text(
         ws,
         [
             "-c",

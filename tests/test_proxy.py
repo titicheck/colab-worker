@@ -1,4 +1,4 @@
-"""Offline unit and integration tests for colab_worker.ops.tunnel."""
+"""Offline unit and integration tests for colab_worker.ops.proxy."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from typing import Any
 import httpx, pytest
 from conftest import call_asgi, chat_resp, prom_text, run_async
 
-from colab_worker.ops import RemoteAuthProxy, build_remote_auth_proxy_app
-from colab_worker.ops import tunnel as tunnel_mod
+from colab_worker.ops import InferenceProxy, build_inference_proxy_app, validate_private_bind_host
+from colab_worker.ops import proxy as proxy_mod
 
 
 class _FnStream(httpx.AsyncByteStream):
@@ -40,7 +40,7 @@ def _ok_json(_req: httpx.Request) -> httpx.Response:
 
 
 def _make_app(handler: Callable[[httpx.Request], Any] = _ok_json, token: str = "secret", **kw: Any) -> Any:
-    return build_remote_auth_proxy_app("http://upstream.local", token, upstream_transport=httpx.MockTransport(handler), **kw)
+    return build_inference_proxy_app("http://upstream.local", token, upstream_transport=httpx.MockTransport(handler), **kw)
 
 
 @asynccontextmanager
@@ -70,8 +70,8 @@ def _collect(events: list[dict[str, Any]]) -> Callable[[dict[str, Any]], Any]:
     return lambda m: asyncio.sleep(0, result=events.append(m))
 
 
-async def _inflate_all(raw: bytes, max_bytes: int, *, max_members: int = tunnel_mod.DEFAULT_MAX_GZIP_MEMBERS) -> bytes:
-    inf = tunnel_mod._GzipStreamInflater(max_bytes, max_gzip_members=max_members)
+async def _inflate_all(raw: bytes, max_bytes: int, *, max_members: int = proxy_mod.DEFAULT_MAX_GZIP_MEMBERS) -> bytes:
+    inf = proxy_mod._GzipStreamInflater(max_bytes, max_gzip_members=max_members)
     await inf.afeed(raw)
     inf.finish()
     return b"".join(inf.chunks)
@@ -106,7 +106,7 @@ async def test_proxy_asgi_auth_gzip_and_live_uvicorn_keepalive() -> None:
             r_gz = await client.post("/v1/chat/completions", content=gz_body, headers={"Authorization": "Bearer proxy-token-123", "Content-Type": "application/json", "Content-Encoding": "gzip"})
             assert r_gz.status_code == 200 and json.loads(received_bodies[-1][2].decode("utf-8"))["msg"] == "hello" * 200
 
-    async with RemoteAuthProxy("http://upstream.local", "proxy-token-123", host="127.0.0.1", port=0, keepalive_interval_s=0.05, upstream_transport=httpx.MockTransport(upstream)) as proxy:
+    async with InferenceProxy("http://upstream.local", "proxy-token-123", host="127.0.0.1", port=0, keepalive_interval_s=0.05, upstream_transport=httpx.MockTransport(upstream)) as proxy:
         assert proxy.port > 0
         async with httpx.AsyncClient(timeout=5.0) as tcp_client:
             async with tcp_client.stream("POST", f"{proxy.url}/v1/chat/completions", json={"stream": True}, headers={"Authorization": "Bearer proxy-token-123"}) as resp:
@@ -167,7 +167,7 @@ async def test_proxy_disconnect_fails_closed_and_sse_line_buffer() -> None:
         assert b": keepalive\n" in chunks and not any(c == b": keepalive\n\n" for c in chunks)
         assert b'data: {"part": "ok"}\n' in chunks and b"data: trailing-no-nl" in chunks
 
-    proxy = RemoteAuthProxy("http://upstream.local", "secret", host="127.0.0.1", port=0)
+    proxy = InferenceProxy("http://upstream.local", "secret", host="127.0.0.1", port=0)
     start_task = asyncio.create_task(proxy.start())
     await asyncio.sleep(0)
     start_task.cancel()
@@ -266,7 +266,7 @@ async def test_proxy_upstream_errors_sse_disconnect_and_close_cleanup() -> None:
     async def _boom() -> None:
         raise RuntimeError("startup boom")
 
-    proxy = RemoteAuthProxy("http://upstream.local", "secret", host="127.0.0.1", port=0)
+    proxy = InferenceProxy("http://upstream.local", "secret", host="127.0.0.1", port=0)
     proxy._sock, proxy._task = dummy_sock, asyncio.create_task(_boom())
     await asyncio.sleep(0)
     setattr(proxy.app, "_cw_close", _closer)
@@ -289,51 +289,51 @@ async def test_proxy_bodyless_sse_emits_no_keepalive_or_body(method: str, expect
 
 
 async def test_gzip_stream_inflater_limits_and_coalescing() -> None:
-    assert not hasattr(tunnel_mod._GzipStreamInflater, "feed")
+    assert not hasattr(proxy_mod._GzipStreamInflater, "feed")
     assert await _inflate_all(b"".join(gzip.compress(b"") for _ in range(64)), 64) == b""
     for bad_raw, cap, max_m in (
-        (b"".join(gzip.compress(b"") for _ in range(65)), 64, tunnel_mod.DEFAULT_MAX_GZIP_MEMBERS),
-        (gzip.compress(b"ok") + b"junk", 64, tunnel_mod.DEFAULT_MAX_GZIP_MEMBERS),
-        (gzip.compress(b"ok") + gzip.compress(b"more")[:-4], 64, tunnel_mod.DEFAULT_MAX_GZIP_MEMBERS),
+        (b"".join(gzip.compress(b"") for _ in range(65)), 64, proxy_mod.DEFAULT_MAX_GZIP_MEMBERS),
+        (gzip.compress(b"ok") + b"junk", 64, proxy_mod.DEFAULT_MAX_GZIP_MEMBERS),
+        (gzip.compress(b"ok") + gzip.compress(b"more")[:-4], 64, proxy_mod.DEFAULT_MAX_GZIP_MEMBERS),
         (b"".join(gzip.compress(b"") for _ in range(5)), 64, 4),
-        (b"", 64, tunnel_mod.DEFAULT_MAX_GZIP_MEMBERS),
+        (b"", 64, proxy_mod.DEFAULT_MAX_GZIP_MEMBERS),
     ):
-        with pytest.raises(tunnel_mod._BadGzip):
+        with pytest.raises(proxy_mod._BadGzip):
             await _inflate_all(bad_raw, cap, max_members=max_m)
 
-    with pytest.raises(tunnel_mod._PayloadTooLarge):
+    with pytest.raises(proxy_mod._PayloadTooLarge):
         await _inflate_all(gzip.compress(b"A" * 64) + gzip.compress(b"B"), 64)
     assert await _inflate_all(gzip.compress(b"A" * 64) + gzip.compress(b""), 64) == b"A" * 64
 
     big_a, big_b = b"A" * 70000, b"B" * 50000
     gz_multi = gzip.compress(big_a) + gzip.compress(big_b)
     assert await _inflate_all(gz_multi, len(big_a) + len(big_b)) == big_a + big_b
-    with pytest.raises(tunnel_mod._PayloadTooLarge):
+    with pytest.raises(proxy_mod._PayloadTooLarge):
         await _inflate_all(gz_multi, len(big_a) + len(big_b) - 1)
 
     multi_parts = [b"alpha-" * 20, b"", b"beta-" * 30, b"gamma"]
     multi_gz = b"".join(gzip.compress(p) for p in multi_parts)
-    inf = tunnel_mod._GzipStreamInflater(max_decompressed_bytes=4096, max_gzip_members=8)
+    inf = proxy_mod._GzipStreamInflater(max_decompressed_bytes=4096, max_gzip_members=8)
     for i in range(len(multi_gz)):
         await inf.afeed(multi_gz[i : i + 1])
     inf.finish()
     assert b"".join(inf.chunks) == b"".join(multi_parts)
 
-    empty_inf = tunnel_mod._GzipStreamInflater(max_decompressed_bytes=64)
-    with pytest.raises(tunnel_mod._BadGzip):
+    empty_inf = proxy_mod._GzipStreamInflater(max_decompressed_bytes=64)
+    with pytest.raises(proxy_mod._BadGzip):
         empty_inf.finish()
-    trunc_inf = tunnel_mod._GzipStreamInflater(max_decompressed_bytes=64)
+    trunc_inf = proxy_mod._GzipStreamInflater(max_decompressed_bytes=64)
     await trunc_inf.afeed(gzip.compress(b"hello world")[:-3])
-    with pytest.raises(tunnel_mod._BadGzip):
+    with pytest.raises(proxy_mod._BadGzip):
         trunc_inf.finish()
-    over_inf = tunnel_mod._GzipStreamInflater(max_decompressed_bytes=64, max_gzip_members=2)
-    with pytest.raises(tunnel_mod._BadGzip):
+    over_inf = proxy_mod._GzipStreamInflater(max_decompressed_bytes=64, max_gzip_members=2)
+    with pytest.raises(proxy_mod._BadGzip):
         await over_inf.afeed(b"".join(gzip.compress(b"x") for _ in range(3)))
 
     payload = b"0123456789abcdef" * 6400
     co = zlib.compressobj(level=0, wbits=16 + zlib.MAX_WBITS)
     gz_raw = co.compress(payload) + co.flush()
-    inf_coal = tunnel_mod._GzipStreamInflater(max_decompressed_bytes=200_000)
+    inf_coal = proxy_mod._GzipStreamInflater(max_decompressed_bytes=200_000)
     for i in range(len(gz_raw)):
         await inf_coal.afeed(gz_raw[i : i + 1])
     inf_coal.finish()
@@ -349,14 +349,14 @@ async def test_gzip_stream_inflater_limits_and_coalescing() -> None:
 @pytest.mark.parametrize("bad_val", [True, False, 0, 0.0, -1.5, math.nan, math.inf, -math.inf])
 def test_proxy_rejects_invalid_timeouts(kw: str, bad_val: Any) -> None:
     with pytest.raises(ValueError, match=kw):
-        build_remote_auth_proxy_app("http://upstream.local", "secret", **{kw: bad_val})
+        build_inference_proxy_app("http://upstream.local", "secret", **{kw: bad_val})
 
 
 @pytest.mark.parametrize("kw", ["max_request_bytes", "max_decompressed_bytes"])
 @pytest.mark.parametrize("bad_val", [True, False, 0, -1, 1.5, math.nan, math.inf])
 def test_proxy_rejects_non_strict_int_caps(kw: str, bad_val: Any) -> None:
     with pytest.raises(ValueError, match=kw):
-        build_remote_auth_proxy_app("http://up.local", "tok", **{kw: bad_val})
+        build_inference_proxy_app("http://up.local", "tok", **{kw: bad_val})
 
 
 async def test_proxy_body_timeout_drip_feed_and_semaphore_release() -> None:
@@ -479,7 +479,7 @@ async def test_proxy_zero_body_pre_read_gate_and_cancel_recovery() -> None:
     async def _recv_hold() -> dict[str, Any]:
         nonlocal entered
         entered += 1
-        if entered == tunnel_mod.DEFAULT_MAX_CONCURRENT_DECOMPRESS:
+        if entered == proxy_mod.DEFAULT_MAX_CONCURRENT_DECOMPRESS:
             all_entered.set()
         await hold_evt.wait()
         return {"type": "http.request", "body": gzip.compress(b"{}"), "more_body": False}
@@ -498,9 +498,9 @@ async def test_proxy_zero_body_pre_read_gate_and_cancel_recovery() -> None:
             st_g, hdrs_g, _ = await call_asgi(app_gate, path="/v1/chat", headers=_gz_auth(), receive=receive_fn)
             return st_g, {k.lower(): v for k, v in hdrs_g}
 
-        holders = [asyncio.create_task(_invoke_gate(_recv_hold)) for _ in range(tunnel_mod.DEFAULT_MAX_CONCURRENT_DECOMPRESS)]
+        holders = [asyncio.create_task(_invoke_gate(_recv_hold)) for _ in range(proxy_mod.DEFAULT_MAX_CONCURRENT_DECOMPRESS)]
         await asyncio.wait_for(all_entered.wait(), timeout=2.0)
-        waiter_tasks = [asyncio.create_task(_invoke_gate(_recv_overflow)) for _ in range(tunnel_mod.DEFAULT_MAX_DECOMPRESS_WAITERS)]
+        waiter_tasks = [asyncio.create_task(_invoke_gate(_recv_overflow)) for _ in range(proxy_mod.DEFAULT_MAX_DECOMPRESS_WAITERS)]
         await asyncio.sleep(0.02)
         st_503_full, hdrs_full = await _invoke_gate(_recv_overflow)
         assert st_503_full == 503 and hdrs_full.get(b"retry-after") == b"1" and overflow_reads == 0
@@ -570,7 +570,7 @@ async def test_proxy_watch_disconnect_spurious_events_and_live_sse_error() -> No
     async with _open_app(lambda _r: httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FnStream(_two_chunk)), keepalive_interval_s=0.5) as app_flood:
         await asyncio.wait_for(call_asgi(app_flood, path="/v1/sse", headers=_auth(), receive=_recv_flood, send=_send_flood), timeout=2.0)
         sse_flood_done.set()
-        assert sp_flood_count == 1 + tunnel_mod._MAX_SPURIOUS_DISCONNECT_EVENTS
+        assert sp_flood_count == 1 + proxy_mod._MAX_SPURIOUS_DISCONNECT_EVENTS
 
     async def _mid_err() -> AsyncIterator[bytes]:
         yield b'data: {"ok":true}\n\n'
@@ -580,7 +580,7 @@ async def test_proxy_watch_disconnect_spurious_events_and_live_sse_error() -> No
         await request.aread()
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FnStream(_mid_err))
 
-    async with RemoteAuthProxy("http://upstream.local", "secret", upstream_transport=httpx.MockTransport(_live_handler), keepalive_interval_s=0.5) as proxy:
+    async with InferenceProxy("http://upstream.local", "secret", upstream_transport=httpx.MockTransport(_live_handler), keepalive_interval_s=0.5) as proxy:
         async with httpx.AsyncClient(trust_env=False, timeout=5.0) as client:
             with pytest.raises(httpx.HTTPError):
                 async with client.stream("POST", f"{proxy.url}/v1/sse-mid-err", headers={"Authorization": "Bearer secret"}, content=b"{}") as resp:
@@ -590,7 +590,7 @@ async def test_proxy_watch_disconnect_spurious_events_and_live_sse_error() -> No
 
 
 # ---------------------------------------------------------------------------
-# Single-active-loop owner invariants & RemoteAuthProxy lifecycle
+# Single-active-loop owner invariants & InferenceProxy lifecycle
 # ---------------------------------------------------------------------------
 
 
@@ -615,7 +615,7 @@ def _install_tracking_client(monkeypatch: pytest.MonkeyPatch) -> tuple[list[tupl
                 first_closed.set()
             await super().aclose()
 
-    monkeypatch.setattr(tunnel_mod.httpx, "AsyncClient", _TrackingAsyncClient)
+    monkeypatch.setattr(proxy_mod.httpx, "AsyncClient", _TrackingAsyncClient)
     return created, closed, first_closed
 
 
@@ -676,7 +676,7 @@ async def test_proxy_per_generation_gate_isolation() -> None:
             if not sent_first:
                 sent_first = True
                 holder_started += 1
-                if holder_started == tunnel_mod.DEFAULT_MAX_CONCURRENT_DECOMPRESS:
+                if holder_started == proxy_mod.DEFAULT_MAX_CONCURRENT_DECOMPRESS:
                     holders_ready.set()
                 return {"type": "http.request", "body": gzip.compress(b"{}"), "more_body": True}
             await release_holders.wait()
@@ -684,7 +684,7 @@ async def test_proxy_per_generation_gate_isolation() -> None:
 
         return _recv
 
-    holders = [asyncio.create_task(call_asgi(gate_app, path="/v1/chat", headers=_gz_auth("tok"), receive=_make_holder_recv())) for _ in range(tunnel_mod.DEFAULT_MAX_CONCURRENT_DECOMPRESS)]
+    holders = [asyncio.create_task(call_asgi(gate_app, path="/v1/chat", headers=_gz_auth("tok"), receive=_make_holder_recv())) for _ in range(proxy_mod.DEFAULT_MAX_CONCURRENT_DECOMPRESS)]
     await holders_ready.wait()
     await asyncio.sleep(0.02)
     waiter = asyncio.create_task(call_asgi(gate_app, path="/v1/chat", headers=_gz_auth("tok"), body=gzip.compress(b"{}")))
@@ -699,7 +699,7 @@ async def test_proxy_per_generation_gate_isolation() -> None:
 
 
 async def test_sse_oversized_line_and_ipv6_host_strip() -> None:
-    proxy = RemoteAuthProxy("http://127.0.0.1:9999", "tok", host="[::1]")
+    proxy = InferenceProxy("http://127.0.0.1:9999", "tok", host="[::1]")
     assert proxy.host == "::1" and proxy.url.startswith("http://[::1]:")
 
     cap = 1024 * 1024
@@ -712,7 +712,7 @@ async def test_sse_oversized_line_and_ipv6_host_strip() -> None:
         await asyncio.sleep(0.08)
         yield part3
 
-    app = build_remote_auth_proxy_app("http://127.0.0.1:9999", "tok", keepalive_interval_s=0.03, upstream_transport=httpx.MockTransport(lambda _r: httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FnStream(_chunked))))
+    app = build_inference_proxy_app("http://127.0.0.1:9999", "tok", keepalive_interval_s=0.03, upstream_transport=httpx.MockTransport(lambda _r: httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_FnStream(_chunked))))
     try:
         _, _, streamed = await call_asgi(app, path="/v1/chat/completions", headers=_auth("tok"), receive=_once_recv())
         assert streamed == part1 + part2 + part3 and b": keepalive\n" not in streamed
@@ -723,7 +723,7 @@ async def test_sse_oversized_line_and_ipv6_host_strip() -> None:
 async def test_remote_auth_proxy_deleted_attrs_and_concurrent_start_waiters(monkeypatch: pytest.MonkeyPatch) -> None:
     import uvicorn as _uvicorn
 
-    proxy = RemoteAuthProxy("http://127.0.0.1:9999", "secret-tok", host="127.0.0.1", port=0)
+    proxy = InferenceProxy("http://127.0.0.1:9999", "secret-tok", host="127.0.0.1", port=0)
     assert not hasattr(proxy, "upstream_url") and not hasattr(proxy, "token")
 
     async def _slow_fail_serve(self: Any, sockets: Any = None) -> None:
@@ -733,6 +733,129 @@ async def test_remote_auth_proxy_deleted_attrs_and_concurrent_start_waiters(monk
     monkeypatch.setattr(_uvicorn.Server, "serve", _slow_fail_serve)
     start_res = await asyncio.gather(proxy.start(), proxy.start(), return_exceptions=True)
     assert all(isinstance(r, RuntimeError) for r in start_res)
+
+
+async def test_proxy_no_auth_strips_authorization_and_rejects_contradictory_config() -> None:
+    for bad_token in (None, "", "   "):
+        with pytest.raises(ValueError, match="non-empty Bearer token"):
+            build_inference_proxy_app("http://upstream.local", bad_token, allow_no_auth=False)
+        with pytest.raises(ValueError, match="non-empty Bearer token"):
+            InferenceProxy("http://upstream.local", bad_token, allow_no_auth=False)
+
+    with pytest.raises(ValueError, match="allow_no_auth"):
+        build_inference_proxy_app("http://upstream.local", "secret", allow_no_auth=True)
+    with pytest.raises(ValueError, match="allow_no_auth"):
+        InferenceProxy("http://upstream.local", "secret", allow_no_auth=True)
+
+    captured_auth: list[list[bytes]] = []
+
+    def upstream(req: httpx.Request) -> httpx.Response:
+        captured_auth.append([v for k, v in req.headers.raw if k.lower() == b"authorization"])
+        return httpx.Response(200, json={"ok": True})
+
+    app = build_inference_proxy_app(
+        "http://upstream.local",
+        None,
+        allow_no_auth=True,
+        upstream_transport=httpx.MockTransport(upstream),
+    )
+    try:
+        # Missing Authorization succeeds (no 401).
+        st_none, _, _ = await call_asgi(app, method="GET", path="/v1/models", headers=[])
+        # Duplicate Authorization succeeds (no 400) and is stripped upstream.
+        st_dup, _, _ = await call_asgi(
+            app,
+            method="GET",
+            path="/v1/models",
+            headers=[
+                (b"authorization", b"Bearer EMPTY"),
+                (b"authorization", b"Bearer stray"),
+            ],
+        )
+        assert st_none == 200 and st_dup == 200
+        assert captured_auth == [[], []]
+    finally:
+        await app._cw_close()  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("127.0.0.1", "127.0.0.1"),
+        ("127.0.0.2", "127.0.0.2"),
+        ("::1", "::1"),
+        ("[::1]", "::1"),
+        ("localhost", "localhost"),
+        ("LOCALHOST", "localhost"),
+        ("  localhost  ", "localhost"),
+        ("10.0.0.5", "10.0.0.5"),
+        ("172.16.0.1", "172.16.0.1"),
+        ("172.31.255.254", "172.31.255.254"),
+        ("192.168.1.42", "192.168.1.42"),
+        ("100.64.0.1", "100.64.0.1"),
+        ("100.127.255.254", "100.127.255.254"),
+        ("fd7a:115c:a1e0::1", "fd7a:115c:a1e0::1"),
+        ("[fd7a:115c:a1e0::1]", "fd7a:115c:a1e0::1"),
+        ("fc00::1", "fc00::1"),
+        ("::ffff:127.0.0.1", "::ffff:127.0.0.1"),
+        ("::ffff:100.64.0.1", "::ffff:100.64.0.1"),
+        ("::ffff:192.168.1.10", "::ffff:192.168.1.10"),
+    ],
+)
+def test_proxy_no_auth_bind_guard_allows_private_mesh_hosts(host: str, expected: str) -> None:
+    assert validate_private_bind_host(host) == expected
+    proxy = InferenceProxy("http://127.0.0.1:8000", allow_no_auth=True, host=host)
+    assert proxy.host == expected
+
+
+@pytest.mark.parametrize(
+    "bad_host",
+    [
+        "",
+        "   ",
+        "0.0.0.0",
+        "::",
+        "::ffff:0.0.0.0",
+        "8.8.8.8",
+        "::ffff:8.8.8.8",
+        "100.63.255.255",
+        "100.128.0.0",
+        "172.15.255.255",
+        "172.32.0.0",
+        "2001:db8::1",
+        "fe80::1",
+        "example.com",
+        "myhost.local",
+    ],
+)
+def test_proxy_no_auth_bind_guard_rejects_public_and_wildcard_hosts(
+    bad_host: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(ValueError):
+        validate_private_bind_host(bad_host)
+    with pytest.raises(ValueError):
+        InferenceProxy("http://127.0.0.1:8000", allow_no_auth=True, host=bad_host)
+    assert proxy_mod._main(["--no-auth", "--host", bad_host]) == 2
+    assert "error:" in capsys.readouterr().err
+
+
+def test_proxy_cli_default_token_env_and_no_auth_uvicorn_args(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import uvicorn as _uvicorn
+
+    calls: list[tuple[str, int]] = []
+    monkeypatch.setattr(_uvicorn, "run", lambda _app, host, port, **_kw: calls.append((host, port)))
+    monkeypatch.delenv("CW_PROXY_TOKEN", raising=False)
+    assert proxy_mod._main(["--host", "127.0.0.1", "--port", "8080"]) == 2
+    assert "CW_PROXY_TOKEN" in capsys.readouterr().err
+
+    monkeypatch.setenv("CW_PROXY_TOKEN", "tok-123")
+    assert proxy_mod._main(["--host", "[::1]", "--port", "8081"]) == 0
+    assert proxy_mod._main(["--no-auth", "--host", "100.64.0.10", "--port", "8082"]) == 0
+    assert calls == [("::1", 8081), ("100.64.0.10", 8082)]
 
 
 async def test_proxy_non_sse_chunked_streaming() -> None:

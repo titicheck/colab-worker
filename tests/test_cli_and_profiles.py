@@ -19,7 +19,7 @@ import pytest
 from colab_worker.core import client as client_mod
 from colab_worker.core.client import ClientConfig, InferenceClient, ProfileRegistry, parse_env_file
 from colab_worker.core.trajectory import WorkerSummary
-from colab_worker.core.worker import ConcurrencyPolicy, WorkerResult, reset_concurrency_controllers
+from colab_worker.core.worker import WorkerResult
 from colab_worker.interfaces import cli
 from colab_worker.interfaces.cli import compute_compile_cache_key
 from colab_worker.mechanisms import JobRuntime
@@ -133,39 +133,44 @@ async def test_qwen4_presets_schema_and_no_echo_reasoning_on_wire() -> None:
 
 
 def test_hardware_env_profiles_match_calibration_ledger() -> None:
-    a100_path, h100_path, g4_path = QWEN4_DIR / "a100-40g.env", QWEN4_DIR / "h100-80g.env", QWEN4_DIR / "g4-96g.env"
-    a100 = parse_env_file(a100_path)
-    assert a100["MODEL_ID"] == "Mohammed-nabulsi/Qwen4-35B-A3B-AWQ-W4A16"
-    assert a100["MODEL_REV"] == "b1b8a6f06c929b5c54a3ff3054a72bfb04b782ef"
-    assert (a100["MAX_MODEL_LEN"], a100["KV_CACHE_DTYPE"], a100["INDEXER_KV_DTYPE"]) == ("262144", "fp8", "")
-    assert (a100["LANGUAGE_MODEL_ONLY"], a100["MAX_NUM_SEQS"], a100["MAX_NUM_BATCHED_TOKENS"], a100["GPU_MEM_UTIL"]) == ("1", "8", "8192", "0.95")
-    assert json.loads(a100["SPEC_CONFIG"]) == {"method": "mtp", "num_speculative_tokens": 3}
-    assert json.loads(a100["ENGRAM_CONFIG"]) == {"cpu_offload": True}
-    assert "[VERIFIED]" in a100_path.read_text(encoding="utf-8")
+    sm80_path, sm90_path, sm120_path = QWEN4_DIR / "sm80-40g.env", QWEN4_DIR / "sm90-80g.env", QWEN4_DIR / "sm120-96g.env"
+    sm80 = parse_env_file(sm80_path)
+    assert sm80["GPU_TIER"] == "sm80-40g"
+    assert sm80["MODEL_ID"] == "Mohammed-nabulsi/Qwen4-35B-A3B-AWQ-W4A16"
+    assert sm80["MODEL_REV"] == "b1b8a6f06c929b5c54a3ff3054a72bfb04b782ef"
+    assert (sm80["MAX_MODEL_LEN"], sm80["KV_CACHE_DTYPE"], sm80["INDEXER_KV_DTYPE"]) == ("262144", "fp8", "")
+    assert (sm80["LANGUAGE_MODEL_ONLY"], sm80["MAX_NUM_SEQS"], sm80["MAX_NUM_BATCHED_TOKENS"], sm80["GPU_MEM_UTIL"]) == ("1", "8", "8192", "0.95")
+    assert json.loads(sm80["SPEC_CONFIG"]) == {"method": "mtp", "num_speculative_tokens": 3}
+    assert json.loads(sm80["ENGRAM_CONFIG"]) == {"cpu_offload": True}
+    assert "[VERIFIED]" in sm80_path.read_text(encoding="utf-8")
 
-    h100 = parse_env_file(h100_path)
-    assert h100["MODEL_ID"] == "Qwen/Qwen4-35B-A3B-FP8"
-    assert h100["MODEL_REV"] == "96ea0a8503cae69ab63ba4710bce595e50d2998e"
-    assert (h100["MAX_MODEL_LEN"], h100["KV_CACHE_DTYPE"], h100["MAX_NUM_SEQS"], h100["MAX_NUM_BATCHED_TOKENS"]) == ("524288", "fp8", "24", "16384")
-    assert "# [UNVERIFIED]" in h100_path.read_text(encoding="utf-8")
+    sm90 = parse_env_file(sm90_path)
+    assert sm90["GPU_TIER"] == "sm90-80g"
+    assert sm90["MODEL_ID"] == "Qwen/Qwen4-35B-A3B-FP8"
+    assert sm90["MODEL_REV"] == "96ea0a8503cae69ab63ba4710bce595e50d2998e"
+    assert (sm90["MAX_MODEL_LEN"], sm90["KV_CACHE_DTYPE"], sm90["MAX_NUM_SEQS"], sm90["MAX_NUM_BATCHED_TOKENS"]) == ("524288", "fp8", "24", "16384")
+    assert "# [UNVERIFIED]" in sm90_path.read_text(encoding="utf-8")
 
-    g4 = parse_env_file(g4_path)
-    assert g4["MODEL_ID"] == "Qwen/Qwen4-35B-A3B-FP8"
-    assert g4["MODEL_REV"] == "96ea0a8503cae69ab63ba4710bce595e50d2998e"
-    assert (g4["MAX_MODEL_LEN"], g4["KV_CACHE_DTYPE"], g4["INDEXER_KV_DTYPE"]) == ("524288", "nvfp4", "fp8")
-    assert (g4["LANGUAGE_MODEL_ONLY"], g4["TRUST_REMOTE_CODE"], g4["MAX_NUM_SEQS"], g4["MAX_NUM_BATCHED_TOKENS"], g4["GPU_MEM_UTIL"]) == ("1", "1", "24", "16384", "auto")
-    assert json.loads(g4["SPEC_CONFIG"]) == {"method": "mtp", "num_speculative_tokens": 3}
-    assert "index_share_for_mtp_iteration" not in g4["SPEC_CONFIG"]
-    assert json.loads(g4["ENGRAM_CONFIG"]) == {"cpu_offload": True}
-    assert g4["HF_OVERRIDES"] == ""
-    g4_text = g4_path.read_text(encoding="utf-8")
-    assert "[VERIFIED] canonical baseline" in g4_text and "provisional" not in g4_text and "[UNVERIFIED]" not in g4_text
-
-    g4_conc = ConcurrencyPolicy.from_env_file(g4_path)
-    assert g4_conc.kv_pause_threshold == pytest.approx(0.88)
-    assert g4_conc.kv_resume_threshold == pytest.approx(0.82)
-    assert g4_conc.waiting_kv_gate == pytest.approx(0.75)
-    assert g4_conc.max_admit_per_window == 4
+    sm120 = parse_env_file(sm120_path)
+    assert sm120["GPU_TIER"] == "sm120-96g"
+    assert sm120["MODEL_ID"] == "Qwen/Qwen4-35B-A3B-FP8"
+    assert sm120["MODEL_REV"] == "96ea0a8503cae69ab63ba4710bce595e50d2998e"
+    assert (sm120["MAX_MODEL_LEN"], sm120["KV_CACHE_DTYPE"], sm120["INDEXER_KV_DTYPE"]) == ("524288", "nvfp4", "fp8")
+    assert (sm120["LANGUAGE_MODEL_ONLY"], sm120["TRUST_REMOTE_CODE"], sm120["MAX_NUM_SEQS"], sm120["MAX_NUM_BATCHED_TOKENS"], sm120["GPU_MEM_UTIL"]) == ("1", "1", "24", "16384", "auto")
+    assert json.loads(sm120["SPEC_CONFIG"]) == {"method": "mtp", "num_speculative_tokens": 3}
+    assert "index_share_for_mtp_iteration" not in sm120["SPEC_CONFIG"]
+    assert json.loads(sm120["ENGRAM_CONFIG"]) == {"cpu_offload": True}
+    assert sm120["HF_OVERRIDES"] == ""
+    sm120_text = sm120_path.read_text(encoding="utf-8")
+    assert "[VERIFIED] canonical baseline" in sm120_text and "provisional" not in sm120_text and "[UNVERIFIED]" not in sm120_text
+    expected_sm120_keys = {
+        "PROFILE_NAME", "GPU_TIER", "MODEL_ID", "MODEL_REV", "SERVED_MODEL_NAME",
+        "MAX_MODEL_LEN", "KV_CACHE_DTYPE", "INDEXER_KV_DTYPE", "LANGUAGE_MODEL_ONLY",
+        "TRUST_REMOTE_CODE", "MAX_NUM_SEQS", "MAX_NUM_BATCHED_TOKENS", "GPU_MEM_UTIL",
+        "SPEC_CONFIG", "ENGRAM_CONFIG", "HF_OVERRIDES", "REASONING_PARSER",
+        "TOOL_CALL_PARSER", "VLLM_VERSION", "TRANSFORMERS_VERSION", "TOKENIZERS_VERSION",
+    }
+    assert set(sm120) == expected_sm120_keys
 
 
 def test_compile_cache_key_determinism_all_7_dimensions() -> None:
@@ -216,17 +221,17 @@ def test_bundled_dir_resolution_precedence_and_no_default_repo_root(
         (fake_repo / rel).mkdir()
         (fake_repo / "src" / "colab_worker" / "_bundled" / rel).mkdir(parents=True)
     monkeypatch.setattr(client_mod, "__file__", str(fake_client))
-    assert client_mod._resolve_bundled_dir("profiles") == fake_repo / "src" / "colab_worker" / "_bundled" / "profiles"
-    assert client_mod._resolve_bundled_dir("server") == fake_repo / "src" / "colab_worker" / "_bundled" / "server"
+    assert client_mod.resolve_bundled_dir("profiles") == fake_repo / "src" / "colab_worker" / "_bundled" / "profiles"
+    assert client_mod.resolve_bundled_dir("server") == fake_repo / "src" / "colab_worker" / "_bundled" / "server"
 
     for rel in ("profiles", "server"):
         shutil.rmtree(fake_repo / "src" / "colab_worker" / "_bundled" / rel)
-    assert client_mod._resolve_bundled_dir("profiles") == fake_repo / "profiles"
-    assert client_mod._resolve_bundled_dir("server") == fake_repo / "server"
+    assert client_mod.resolve_bundled_dir("profiles") == fake_repo / "profiles"
+    assert client_mod.resolve_bundled_dir("server") == fake_repo / "server"
 
     monkeypatch.setattr(client_mod, "__file__", str(Path(tmp_path.anchor) / "a" / "client.py"))
-    assert client_mod._resolve_bundled_dir("profiles") is None
-    assert client_mod._resolve_bundled_dir("server") is None
+    assert client_mod.resolve_bundled_dir("profiles") is None
+    assert client_mod.resolve_bundled_dir("server") is None
 
 
 def test_cli_routing_and_module_help(
@@ -237,7 +242,7 @@ def test_cli_routing_and_module_help(
     assert cli.main(["presets", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == ["qwen4-high", "qwen4-low", "qwen4-none", "qwen4-xhigh"]
 
-    env_path = QWEN4_DIR / "a100-40g.env"
+    env_path = QWEN4_DIR / "sm80-40g.env"
     assert (
         cli.main(
             [
@@ -264,7 +269,7 @@ def test_cli_routing_and_module_help(
             [
                 "run", "--base-url", "http://127.0.0.1:8000/v1", "--target-root", str(tmp_path),
                 "--preset", "qwen4-high", "--prompt", "audit this", "--schema-file", str(schema_file),
-                "--permission-mode", "coding", "--batch-search-alias", "--trajectory", str(tmp_path / "traj.jsonl"),
+                "--permission-mode", "coding", "--trajectory", str(tmp_path / "traj.jsonl"),
                 "--api-key", "k-test", "--no-persist", "--json",
             ]
         )
@@ -273,7 +278,7 @@ def test_cli_routing_and_module_help(
     run_out = json.loads(capsys.readouterr().out)
     assert (run_out["status"], run_out["job_id"], run_out["run_dir"], run_out["result"]) == ("ok", None, None, {"ok": True})
     assert captured_run["preset"] == "qwen4-high" and captured_run["permission_mode"] == "coding"
-    assert captured_run["include_batch_search_alias"] is True and captured_run["api_key"] == "k-test"
+    assert captured_run["api_key"] == "k-test"
     assert captured_run["json_schema"] == {"type": "object", "properties": {"ok": {"type": "boolean"}}}
 
     captured_wf: dict[str, Any] = {}
@@ -305,20 +310,14 @@ def test_cli_routing_and_module_help(
         assert word in help_proc.stdout
 
 
-def test_cli_allowed_root_profile_env_and_cache_flags(
+def test_cli_allowed_root_and_cache_flags(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    reset_concurrency_controllers()
     extra1, extra2 = tmp_path / "extra1", tmp_path / "extra2"
     extra1.mkdir()
     extra2.mkdir()
-    env_file = tmp_path / "custom-gpu.env"
-    env_file.write_text(
-        "KV_PAUSE_THRESHOLD=0.88\nKV_RESUME_THRESHOLD=0.82\nWAITING_KV_GATE=0.75\nMAX_ADMIT_PER_WINDOW=4\n",
-        encoding="utf-8",
-    )
 
     captured_run: dict[str, Any] = {}
 
@@ -332,17 +331,13 @@ def test_cli_allowed_root_profile_env_and_cache_flags(
             [
                 "run", "--base-url", "http://127.0.0.1:8910/v1", "--target-root", str(tmp_path),
                 "--allowed-root", str(extra1), "--allowed-root", str(extra2), "--allowed-root", str(extra1),
-                "--profile-env", str(env_file), "--preset", "qwen4-high", "--prompt", "check", "--no-persist",
+                "--preset", "qwen4-high", "--prompt", "check", "--no-persist",
             ]
         )
         == 0
     )
     capsys.readouterr()
     assert captured_run["allowed_roots"] == [str(tmp_path), str(extra1), str(extra2)]
-    ctrl = captured_run["controller"]
-    assert ctrl is not None and ctrl.policy.kv_pause_threshold == pytest.approx(0.88)
-    assert ctrl.policy.kv_resume_threshold == pytest.approx(0.82) and ctrl.policy.waiting_kv_gate == pytest.approx(0.75)
-    assert ctrl.policy.max_admit_per_window == 4 and ctrl.policy.max_concurrency == 64
 
     captured_wf: dict[str, Any] = {}
 
@@ -350,24 +345,20 @@ def test_cli_allowed_root_profile_env_and_cache_flags(
         captured_wf.update(kwargs)
         return _fake_workflow_result()
 
-    reset_concurrency_controllers()
     monkeypatch.setattr(cli, "run_workflow", fake_run_workflow)
     assert (
         cli.main(
             [
                 "workflow", "--base-url", "http://127.0.0.1:8911/v1", "--target-root", str(tmp_path),
-                "--allowed-root", str(extra1), "--profile-env", str(env_file),
+                "--allowed-root", str(extra1),
                 "--preset", "qwen4-low", "--script", "result = None", "--no-persist",
             ]
         )
         == 0
     )
     assert captured_wf["allowed_roots"] == [str(tmp_path), str(extra1)]
-    assert captured_wf["controller"].policy.kv_pause_threshold == pytest.approx(0.88)
-    assert captured_wf["controller"].policy.max_admit_per_window == 4
-    reset_concurrency_controllers()
 
-    env_path = QWEN4_DIR / "a100-40g.env"
+    env_path = QWEN4_DIR / "sm80-40g.env"
     assert (
         cli.main(
             [
@@ -400,21 +391,18 @@ def test_cli_boolean_optional_flags_tri_state(tmp_path: Path, subcmd: list[str])
 
     ns_def = parser.parse_args(cmd_argv)
     rt_def = cli._make_runtime(ns_def)
-    assert ns_def.batch_search_alias is None and ns_def.compress_requests is None
-    assert rt_def._explicit_batch_search_alias is None and rt_def._explicit_compress_requests is None
-    assert rt_def._resolve_batch_search_alias({"include_batch_search_alias": True}) is True
+    assert ns_def.compress_requests is None
+    assert rt_def._explicit_compress_requests is None
     assert rt_def._resolve_compress_requests({"compress_requests": True}) is True
 
-    ns_true = parser.parse_args([*cmd_argv, "--batch-search-alias", "--compress-requests"])
+    ns_true = parser.parse_args([*cmd_argv, "--compress-requests"])
     rt_true = cli._make_runtime(ns_true)
-    assert ns_true.batch_search_alias is True and ns_true.compress_requests is True
-    assert rt_true._resolve_batch_search_alias({"include_batch_search_alias": False}) is True
+    assert ns_true.compress_requests is True
     assert rt_true._resolve_compress_requests({"compress_requests": False}) is True
 
-    ns_false = parser.parse_args([*cmd_argv, "--no-batch-search-alias", "--no-compress-requests"])
+    ns_false = parser.parse_args([*cmd_argv, "--no-compress-requests"])
     rt_false = cli._make_runtime(ns_false)
-    assert ns_false.batch_search_alias is False and ns_false.compress_requests is False
-    assert rt_false._resolve_batch_search_alias({"include_batch_search_alias": True}) is False
+    assert ns_false.compress_requests is False
     assert rt_false._resolve_compress_requests({"compress_requests": True}) is False
 
 
@@ -423,7 +411,7 @@ def test_cli_cache_env_resolution_detect_and_dim_dedup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     parser = cli.build_parser()
-    g4_env = QWEN4_DIR / "g4-96g.env"
+    g4_env = QWEN4_DIR / "sm120-96g.env"
     common = [
         "cache", "key", "--profile-env", str(g4_env),
         "--sm-arch", "sm120", "--vllm-version", "0.36.0", "--torch-version", "2.14.0+cu130",
@@ -493,17 +481,11 @@ async def test_cli_no_persist_sigterm_json_errors_and_jobs_lifecycle(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     parser = cli.build_parser()
-    env_file = tmp_path / "np.env"
-    env_file.write_text("KV_PAUSE_THRESHOLD=0.77\nMAX_ADMIT_PER_WINDOW=2\n", encoding="utf-8", newline="\n")
     with monkeypatch.context() as mp:
-        mp.setenv("COLAB_WORKER_PROFILE_ENV", str(env_file))
-        mp.setenv("COLAB_WORKER_BATCH_SEARCH_ALIAS", "true")
         mp.setenv("COLAB_WORKER_COMPRESS_REQUESTS", "yes")
         ns_np = parser.parse_args(["run", "--base-url", "http://127.0.0.1:8912/v1", "--target-root", str(tmp_path), "--preset", "qwen4-low", "--prompt", "hi", "--no-persist"])
-        _reg, ctrl, wpol, _hooks, alias_flag = cli._run_no_persist_setup(ns_np)
-        assert ctrl is not None and ctrl.policy.kv_pause_threshold == pytest.approx(0.77)
-        assert wpol.client_config.compress_requests is True and alias_flag is True
-    reset_concurrency_controllers()
+        _reg, wpol, _hooks = cli._run_no_persist_setup(ns_np, base_url=ns_np.base_url)
+        assert wpol.client_config is not None and wpol.client_config.compress_requests is True
 
     cb_holder: list[Any] = []
     loop = asyncio.get_running_loop()
@@ -536,7 +518,7 @@ async def test_cli_no_persist_sigterm_json_errors_and_jobs_lifecycle(
         out = json.loads(capsys.readouterr().out)
         assert out["error_kind"] == "worker_timeout" and out["error_message"] == "timed out after 5s"
 
-    # --no-persist rejects worktree; jobs list/status/result/cleanup roundtrip.
+    # --no-persist rejects worktree.
     assert (
         cli.main(
             [
@@ -548,6 +530,11 @@ async def test_cli_no_persist_sigterm_json_errors_and_jobs_lifecycle(
     )
     assert "cannot be combined" in capsys.readouterr().err
 
+
+def test_cli_jobs_lifecycle_roundtrip(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     run_root = tmp_path / "runs"
     jdir = run_root / "j123"
     jdir.mkdir(parents=True)
@@ -564,12 +551,10 @@ async def test_cli_no_persist_sigterm_json_errors_and_jobs_lifecycle(
     assert not jdir.exists()
 
 
-def test_cli_cmd_remote_exec_controller_and_profile_env_precedence(
+def test_cli_cmd_remote_exec_forwards_api_key(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    prof_env = tmp_path / "prof.env"
-    prof_env.write_text("KV_PAUSE_THRESHOLD=0.86\nMAX_ADMIT_PER_WINDOW=3\n", encoding="utf-8", newline="\n")
     captured_rt: list[JobRuntime] = []
 
     class _FakeExecRuntime(JobRuntime):
@@ -583,24 +568,173 @@ def test_cli_cmd_remote_exec_controller_and_profile_env_precedence(
     monkeypatch.setattr(cli, "JobRuntime", _FakeExecRuntime)
     spec_file = tmp_path / "spec.json"
     spec_file.write_text(
-        json.dumps({"job_id": "remexec1", "base_url": "http://127.0.0.1:18123/v1", "api_key": "k-spec", "concurrency_policy": {"max_concurrency": 9}}),
+        json.dumps({"job_id": "remexec1", "base_url": "http://127.0.0.1:18123/v1", "api_key": "k-spec"}),
         encoding="utf-8",
     )
-    monkeypatch.delenv("COLAB_WORKER_PROFILE_ENV", raising=False)
     monkeypatch.delenv("COLAB_WORKER_API_KEY", raising=False)
     assert cli._cmd_remote_exec(argparse.Namespace(spec=str(spec_file), run_root=str(tmp_path / "rr"))) == 0
-    assert captured_rt[-1]._injected_controller is not None
-    assert captured_rt[-1]._injected_controller.policy.max_concurrency == 9
-    assert captured_rt[-1]._injected_controller._api_key == "k-spec"
-
-    monkeypatch.setenv("COLAB_WORKER_PROFILE_ENV", str(prof_env))
-    assert cli._cmd_remote_exec(argparse.Namespace(spec=str(spec_file), run_root=str(tmp_path / "rr"))) == 0
-    assert captured_rt[-1]._injected_controller is not None
-    assert captured_rt[-1]._injected_controller.policy.kv_pause_threshold == 0.86
-    assert captured_rt[-1]._injected_controller.policy.max_concurrency == 64
+    assert captured_rt[-1].api_key == "k-spec"
+    assert captured_rt[-1].base_url == "http://127.0.0.1:18123/v1"
 
 
 def test_cli_int_or_str_rejects_non_ascii_digits() -> None:
     assert cli._int_or_str("42") == 42
     assert cli._int_or_str("²") == "²"
     assert cli._int_or_str("٣") == "٣"
+
+
+def test_cli_wave2_remote_tailscale_flags_and_aclose(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from colab_worker.interfaces._endpoint import ResolvedEndpoint
+    from colab_worker.mechanisms import JobHandle
+
+    # Fail-closed flag combinations
+    for bad_argv in (
+        ["run", "--plane", "local", "--no-wait", "--base-url", "http://127.0.0.1:8000/v1", "--target-root", str(tmp_path), "--preset", "qwen4-low", "--prompt", "hi"],
+        ["run", "--plane", "remote", "--no-persist", "--ssh-target", "root@100.64.0.1", "--target-root", str(tmp_path), "--preset", "qwen4-low", "--prompt", "hi"],
+        ["run", "--plane", "remote", "--workspace", "worktree", "--ssh-target", "root@100.64.0.1", "--target-root", str(tmp_path), "--preset", "qwen4-low", "--prompt", "hi"],
+        ["run", "--plane", "remote", "--no-wait", "--no-persist", "--ssh-target", "root@100.64.0.1", "--target-root", str(tmp_path), "--preset", "qwen4-low", "--prompt", "hi"],
+    ):
+        assert cli.main(bad_argv) == 2
+        assert capsys.readouterr().err.strip()
+
+    # --tailscale-tag with --no-persist resolves BEFORE dispatch_one
+    seen_dispatch_url: list[str] = []
+
+    async def _fake_resolve(self: Any, plane: str, **_kw: Any) -> ResolvedEndpoint:
+        return ResolvedEndpoint(
+            plane=plane,  # type: ignore[arg-type]
+            base_url=("http://100.64.0.7:8080/v1" if plane == "local" else None),
+            ssh_target=("root@100.64.0.7" if plane == "remote" else None),
+            service_tag="tag:vllm",
+        )
+
+    async def _fake_dispatch(base_url: str, *_a: Any, **_kw: Any) -> WorkerResult:
+        seen_dispatch_url.append(base_url)
+        return _fake_worker_result("qwen4-low", result={"ok": True}, text='{"ok": true}')
+
+    monkeypatch.setattr(cli.EndpointResolver, "resolve", _fake_resolve)
+    monkeypatch.setattr(cli, "dispatch_one", _fake_dispatch)
+    assert (
+        cli.main(
+            [
+                "run", "--tailscale-tag", "tag:vllm", "--target-root", str(tmp_path),
+                "--preset", "qwen4-low", "--prompt", "hi", "--no-persist", "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert seen_dispatch_url == ["http://100.64.0.7:8080/v1"]
+
+    # --plane remote --no-wait --remote-python invokes start + aclose (without wait)
+    events: list[str] = []
+
+    class _SpyRuntime:
+        def __init__(self, **kw: Any) -> None:
+            events.append(f"init:{kw.get('ssh_target')}:{kw.get('remote_python')}")
+
+        def active_local_counts_by_base_url(self) -> dict[str, int]:
+            return {}
+
+        def has_active_task(self, _jid: str, *, run_root: Any = None) -> bool:
+            return False
+
+        async def start(self, *_a: Any, **kw: Any) -> JobHandle:
+            events.append(f"start:{kw.get('plane')}:{kw.get('remote_python')}:{kw.get('service_tag')}")
+            return JobHandle("rem123", "subagent", "remote", "inherit", tmp_path / "rem123", "running")
+
+        async def wait(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            raise AssertionError("wait must not be called under --no-wait")
+
+        async def sync_status(self, jid: str, **_kw: Any) -> dict[str, Any]:
+            events.append(f"sync:{jid}")
+            return {"job_id": jid, "plane": "remote", "state": "ok"}
+
+        def status(self, jid: str, **_kw: Any) -> dict[str, Any]:
+            return {"job_id": jid, "plane": "remote", "state": "running"}
+
+        def result(self, jid: str, **_kw: Any) -> dict[str, Any]:
+            events.append(f"result:{jid}")
+            return {"job_id": jid, "status": "ok"}
+
+        async def cancel(self, jid: str, **_kw: Any) -> dict[str, Any]:
+            events.append(f"cancel:{jid}")
+            return {"job_id": jid, "state": "cancelled"}
+
+        async def aclose(self) -> None:
+            events.append("aclose")
+
+    monkeypatch.setattr(cli, "JobRuntime", _SpyRuntime)
+    assert (
+        cli.main(
+            [
+                "run", "--plane", "remote", "--no-wait", "--tailscale-tag", "tag:vllm",
+                "--remote-python", "/opt/py", "--target-root", str(tmp_path),
+                "--preset", "qwen4-low", "--prompt", "hi", "--json",
+            ]
+        )
+        == 0
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert out["job_id"] == "rem123" and out["state"] == "running"
+    assert "start:remote:/opt/py:tag:vllm" in events and "aclose" in events
+
+    # Zero-arg cw jobs status / result / cancel all call sync_status/cancel + aclose
+    for argv, expected_ev in (
+        (["jobs", "status", "rem123", "--json"], "sync:rem123"),
+        (["jobs", "result", "rem123", "--json"], "result:rem123"),
+        (["jobs", "cancel", "rem123", "--json"], "cancel:rem123"),
+    ):
+        events.clear()
+        assert cli.main(argv) == 0
+        capsys.readouterr()
+        assert expected_ev in events and events[-1] == "aclose"
+
+
+def test_cli_mcp_flags_bind_guard_and_lazy_import(capsys: pytest.CaptureFixture[str]) -> None:
+    parser = cli.build_parser()
+    mcp_sub = next(
+        a.choices["mcp"]
+        for a in parser._actions
+        if getattr(a, "choices", None) and "mcp" in a.choices
+    )
+    opts = {opt for action in mcp_sub._actions for opt in action.option_strings}
+    assert "--transport" in opts
+    assert "--host" in opts
+    assert "--port" in opts
+    assert "--path" in opts
+    assert "--tailscale-tag" in opts
+    assert "--tailscale-port" in opts
+    assert "--tailscale-user" in opts
+    assert "--api-key" not in opts
+    assert "--profile-env" not in opts
+    assert "--stateless-http" not in opts
+
+    # Invalid --host 0.0.0.0 under streamable-http fails closed with exit code 2.
+    assert cli.main(["mcp", "--transport", "streamable-http", "--host", "0.0.0.0"]) == 2
+    assert "0.0.0.0" in capsys.readouterr().err
+
+    # Importing cli and running `cw presets` must not import mcp_server or mcp SDK.
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-X",
+            "utf8",
+            "-c",
+            (
+                "import sys, colab_worker.interfaces.cli as cli; "
+                "assert cli.main(['presets', '--json']) == 0; "
+                "assert 'colab_worker.interfaces.mcp_server' not in sys.modules; "
+                "assert 'mcp.server.mcpserver' not in sys.modules"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr

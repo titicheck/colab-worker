@@ -131,7 +131,7 @@ class PresetSpec:
         return PresetSpec.from_dict(self.name, data)
 
 
-def _resolve_bundled_dir(rel: str) -> Path | None:
+def resolve_bundled_dir(rel: str) -> Path | None:
     """Resolve ``rel`` from wheel-bundled ``_bundled/`` first, then editable repo root."""
     pkg_root = Path(__file__).resolve().parents[1]
     bundled = pkg_root / "_bundled" / rel
@@ -150,7 +150,7 @@ def _default_profiles_dir() -> Path | None:
     if env_dir:
         candidate = Path(env_dir)
         return candidate if candidate.is_dir() else None
-    return _resolve_bundled_dir("profiles")
+    return resolve_bundled_dir("profiles")
 
 
 class ProfileRegistry:
@@ -488,7 +488,7 @@ class InferenceClient:
             pool=self.config.connect_timeout_s,
         )
         # Retain trust_env=True intentionally for client-side remote proxy compatibility
-        # (unlike loopback ops/tunnel.py which uses trust_env=False).
+        # (unlike loopback ops/proxy.py which uses trust_env=False).
         self._client = httpx.AsyncClient(
             base_url=self.config.base_url.rstrip("/"),
             headers=headers,
@@ -608,7 +608,6 @@ class InferenceClient:
         max_model_len: int | None = None,
         estimated_prompt_tokens: int = 0,
         model: str | None = None,
-        on_rate_limit: Callable[[], None] | None = None,
     ) -> ChatResponse:
         """Production black-box inference call accepting only a named ``Preset``."""
         spec = self.registry.get_preset(preset)
@@ -619,7 +618,6 @@ class InferenceClient:
             max_model_len=max_model_len,
             estimated_prompt_tokens=estimated_prompt_tokens,
             model=model,
-            on_rate_limit=on_rate_limit,
         )
 
     async def chat_with_override(
@@ -632,7 +630,6 @@ class InferenceClient:
         max_model_len: int | None = None,
         estimated_prompt_tokens: int = 0,
         model: str | None = None,
-        on_rate_limit: Callable[[], None] | None = None,
     ) -> ChatResponse:
         """Internal/benchmark-only inference call allowing raw Preset overrides."""
         spec = self.registry.get_preset(preset)
@@ -645,7 +642,6 @@ class InferenceClient:
             max_model_len=max_model_len,
             estimated_prompt_tokens=estimated_prompt_tokens,
             model=model,
-            on_rate_limit=on_rate_limit,
         )
 
     async def _dispatch(
@@ -657,7 +653,6 @@ class InferenceClient:
         max_model_len: int | None,
         estimated_prompt_tokens: int,
         model: str | None,
-        on_rate_limit: Callable[[], None] | None = None,
     ) -> ChatResponse:
         effective_max_len = max_model_len
         if effective_max_len is None and model is not None:
@@ -742,8 +737,6 @@ class InferenceClient:
                     latency_s=time.monotonic() - started,
                 )
             except ClientHTTPStatusError as exc:
-                if exc.status_code == 429 and on_rate_limit is not None:
-                    on_rate_limit()
                 if exc.status_code not in _RETRYABLE_STATUS_CODES or attempt >= max_retries:
                     raise
                 delay = self.config.retry_base_delay_s * (2**attempt)

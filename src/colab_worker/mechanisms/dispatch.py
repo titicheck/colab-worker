@@ -12,16 +12,13 @@ from pathlib import Path
 from typing import Any
 
 from colab_worker.core.client import InferenceClient, ProfileRegistry
-from colab_worker.core.tools.builtins import _ACTIVE_PROCESS_TRACKER, ProcessTracker
+from colab_worker.core.tools.builtins import ProcessTracker, bind_process_tracker
 from colab_worker.core.tools.registry import PermissionMode, ToolRegistry
 from colab_worker.core.trajectory import TrajectoryWriter, summarize_workers
 from colab_worker.core.worker import (
-    AdaptiveConcurrencyController,
     RuntimeHooks,
     WorkerPolicy,
     WorkerResult,
-    _resolve_effective_api_key,
-    get_concurrency_controller,
     run_worker,
 )
 
@@ -34,30 +31,13 @@ async def _await_any(value: Any) -> Any:
 
 @asynccontextmanager
 async def mechanism_context(
-    base_url: str,
     *,
     policy: WorkerPolicy | None = None,
-    client: InferenceClient | None = None,
-    controller: AdaptiveConcurrencyController | None = None,
     trajectory_path: str | Path | None = None,
     trajectory_writer: TrajectoryWriter | None = None,
-    api_key: str | None = None,
     hooks: RuntimeHooks | None = None,
-) -> AsyncIterator[
-    tuple[AdaptiveConcurrencyController, TrajectoryWriter | None, RuntimeHooks, ProcessTracker]
-]:
-    """Shared lifecycle context owning controller, trajectory writer, and ProcessTracker binding."""
-    worker_policy = policy or WorkerPolicy()
-    effective_api_key = _resolve_effective_api_key(
-        api_key=api_key,
-        client=client,
-        policy=worker_policy,
-    )
-    active_controller = (
-        controller
-        if controller is not None
-        else get_concurrency_controller(base_url, api_key=effective_api_key)
-    )
+) -> AsyncIterator[tuple[TrajectoryWriter | None, RuntimeHooks, ProcessTracker]]:
+    """Shared lifecycle context owning trajectory writer and ProcessTracker binding."""
     policy_flush = (
         policy.trajectory_flush_each_turn
         if policy is not None
@@ -71,20 +51,15 @@ async def mechanism_context(
     )
 
     base_hooks = hooks or RuntimeHooks()
-    parent_tracker = _ACTIVE_PROCESS_TRACKER.get() or base_hooks.process_tracker
-    shared_tracker = parent_tracker.child() if parent_tracker is not None else ProcessTracker()
-    effective_hooks = replace(base_hooks, process_tracker=shared_tracker)
-    token = _ACTIVE_PROCESS_TRACKER.set(shared_tracker)
     exc_active = False
     try:
-        yield active_controller, active_writer, effective_hooks, shared_tracker
+        with bind_process_tracker(base_hooks.process_tracker) as shared_tracker:
+            effective_hooks = replace(base_hooks, process_tracker=shared_tracker)
+            yield active_writer, effective_hooks, shared_tracker
     except BaseException:
         exc_active = True
-        shared_tracker.kill_all()
         raise
     finally:
-        _ACTIVE_PROCESS_TRACKER.reset(token)
-        shared_tracker.detach()
         if owns_writer and active_writer is not None:
             try:
                 active_writer.close()
@@ -177,10 +152,8 @@ async def dispatch_one(
     role: str = "worker",
     operator: str = "dispatch",
     allowed_roots: Sequence[str | Path] | None = None,
-    include_batch_search_alias: bool = False,
     profile_registry: ProfileRegistry | None = None,
     client: InferenceClient | None = None,
-    controller: AdaptiveConcurrencyController | None = None,
     trajectory_path: str | Path | None = None,
     trajectory_writer: TrajectoryWriter | None = None,
     api_key: str | None = None,
@@ -190,15 +163,11 @@ async def dispatch_one(
 ) -> WorkerResult:
     """Dispatch a single task through ``core.worker.run_worker``."""
     async with mechanism_context(
-        base_url,
         policy=policy,
-        client=client,
-        controller=controller,
         trajectory_path=trajectory_path,
         trajectory_writer=trajectory_writer,
-        api_key=api_key,
         hooks=hooks,
-    ) as (active_controller, active_writer, effective_hooks, _shared_tracker):
+    ) as (active_writer, effective_hooks, _shared_tracker):
         return await run_worker(
             base_url=base_url,
             target_root=target_root,
@@ -212,10 +181,8 @@ async def dispatch_one(
             role=role,
             operator=operator,
             allowed_roots=allowed_roots,
-            include_batch_search_alias=include_batch_search_alias,
             profile_registry=profile_registry,
             client=client,
-            controller=active_controller,
             trajectory_writer=active_writer,
             api_key=api_key,
             model=model,
@@ -234,17 +201,15 @@ async def dispatch_many(
     registry: ToolRegistry | None = None,
     policy: WorkerPolicy | None = None,
     allowed_roots: Sequence[str | Path] | None = None,
-    include_batch_search_alias: bool = False,
     profile_registry: ProfileRegistry | None = None,
     client: InferenceClient | None = None,
-    controller: AdaptiveConcurrencyController | None = None,
     trajectory_path: str | Path | None = None,
     trajectory_writer: TrajectoryWriter | None = None,
     api_key: str | None = None,
     model: str | None = None,
     hooks: RuntimeHooks | None = None,
 ) -> DispatchResult:
-    """Concurrently fan out ``tasks`` through one shared concurrency controller.
+    """Concurrently fan out ``tasks`` with fail-fast sibling cancellation.
 
     Preserves input order on success. If any task raises, cancels remaining
     sibling tasks cleanly and re-raises the first error (in input order)
@@ -252,15 +217,11 @@ async def dispatch_many(
     """
     started = time.monotonic()
     async with mechanism_context(
-        base_url,
         policy=policy,
-        client=client,
-        controller=controller,
         trajectory_path=trajectory_path,
         trajectory_writer=trajectory_writer,
-        api_key=api_key,
         hooks=hooks,
-    ) as (active_controller, active_writer, effective_hooks, shared_tracker):
+    ) as (active_writer, effective_hooks, shared_tracker):
         if not tasks:
             return DispatchResult(
                 results=[],
@@ -284,10 +245,8 @@ async def dispatch_many(
                 role=spec.role,
                 operator=spec.operator,
                 allowed_roots=allowed_roots,
-                include_batch_search_alias=include_batch_search_alias,
                 profile_registry=profile_registry,
                 client=client,
-                controller=active_controller,
                 trajectory_writer=active_writer,
                 api_key=api_key,
                 model=model,

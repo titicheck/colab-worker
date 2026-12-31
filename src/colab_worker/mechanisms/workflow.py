@@ -18,11 +18,10 @@ from pathlib import Path
 from typing import Any
 
 from colab_worker.core.client import InferenceClient, ProfileRegistry
-from colab_worker.core.tools.builtins import _ACTIVE_PROCESS_TRACKER, register_builtin_tools
+from colab_worker.core.tools.builtins import bind_process_tracker, register_builtin_tools
 from colab_worker.core.tools.registry import PermissionMode, ToolRegistry
 from colab_worker.core.trajectory import TrajectoryWriter, WorkerSummary, summarize_workers
 from colab_worker.core.worker import (
-    AdaptiveConcurrencyController,
     RuntimeHooks,
     WorkerExecutionError,
     WorkerPolicy,
@@ -382,11 +381,9 @@ async def run_workflow(
     registry: ToolRegistry | None = None,
     policy: WorkerPolicy | None = None,
     allowed_roots: Sequence[str | Path] | None = None,
-    include_batch_search_alias: bool = False,
     model_map: Mapping[str, str] | None = None,
     profile_registry: ProfileRegistry | None = None,
     client: InferenceClient | None = None,
-    controller: AdaptiveConcurrencyController | None = None,
     trajectory_path: str | Path | None = None,
     trajectory_writer: TrajectoryWriter | None = None,
     api_key: str | None = None,
@@ -395,9 +392,7 @@ async def run_workflow(
 ) -> WorkflowResult:
     """Execute a top-level ``await`` workflow script over ``core.worker.run_worker``.
 
-    Enforces a single shared ``AdaptiveConcurrencyController`` across all
-    agents (including arbitrarily nested ``parallel()`` calls) and unconditionally
-    flushes Trajectory telemetry in ``finally:`` even when a step raises.
+    Unconditionally flushes Trajectory telemetry in ``finally:`` even when a step raises.
     """
     if (script is None) == (script_path is None):
         raise ValueError("Specify exactly one of 'script' or 'script_path'.")
@@ -417,15 +412,11 @@ async def run_workflow(
     effective_roots = allowed_roots if allowed_roots is not None else [target_root]
 
     async with mechanism_context(
-        base_url,
         policy=policy,
-        client=client,
-        controller=controller,
         trajectory_path=trajectory_path,
         trajectory_writer=trajectory_writer,
-        api_key=api_key,
         hooks=hooks,
-    ) as (active_controller, active_writer, effective_hooks, shared_tracker):
+    ) as (active_writer, effective_hooks, shared_tracker):
         if registry is not None:
             tool_registry = registry
         else:
@@ -433,7 +424,6 @@ async def run_workflow(
             register_builtin_tools(
                 tool_registry,
                 effective_roots,
-                include_batch_search_alias=include_batch_search_alias,
                 shell_mode=effective_hooks.shell_mode,
                 process_tracker=shared_tracker,
             )
@@ -523,10 +513,8 @@ async def run_workflow(
                     role=role,
                     operator=operator,
                     allowed_roots=effective_roots,
-                    include_batch_search_alias=include_batch_search_alias,
                     profile_registry=profile_registry,
                     client=client,
-                    controller=active_controller,
                     trajectory_writer=active_writer,
                     api_key=api_key,
                     model=model,
@@ -586,14 +574,8 @@ async def run_workflow(
             item_list = list(items)
 
             async def _run_parallel() -> list[Any]:
-                parent = _ACTIVE_PROCESS_TRACKER.get() or shared_tracker
-                p_tracker = parent.child()
-                tok = _ACTIVE_PROCESS_TRACKER.set(p_tracker)
-                try:
+                with bind_process_tracker(shared_tracker) as p_tracker:
                     return await run_concurrent_fail_fast(item_list, fn, tracker=p_tracker)
-                finally:
-                    _ACTIVE_PROCESS_TRACKER.reset(tok)
-                    p_tracker.detach()
 
             return _LazyAwaitable(_run_parallel)
 

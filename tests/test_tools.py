@@ -42,11 +42,11 @@ from colab_worker.core.tools.builtins import (
     _is_windowsapps_dir,
     _is_wsl_bash_shim,
     _kill_process_tree,
-    _resolve_windows_bash,
     _run_subprocess_sync,
     _truncate_search_text,
     build_sanitized_git_env,
     resolve_search_target,
+    resolve_windows_bash,
     validate_readonly_git_argv,
 )
 from colab_worker.core.tools.mcp_bridge import _make_mcp_invoker
@@ -151,7 +151,7 @@ async def test_read_file_normalization_caps_and_invalid_json(tmp_path: Path) -> 
     assert res_nan.is_error and "Invalid JSON" in (res_nan.error_message or "")
 
 
-async def test_grep_glob_and_batch_search_alias(tmp_path: Path) -> None:
+async def test_grep_and_glob_primitives(tmp_path: Path) -> None:
     init_git_repo(tmp_path, initial_file="hello.txt", commit_message="initial commit")
     src = tmp_path / "src"
     src.mkdir()
@@ -159,13 +159,8 @@ async def test_grep_glob_and_batch_search_alias(tmp_path: Path) -> None:
     (src / "notes.md").write_text("value = 42\n", encoding="utf-8", newline="\n")
     (src / "huge.txt").write_text("\n".join(f"NEEDLE_{i:04d} " + ("z" * 120) for i in range(150)) + "\n", encoding="utf-8", newline="\n")
 
-    reg_default = ToolRegistry(permission_mode="read_only")
-    register_builtin_tools(reg_default, [tmp_path])
-    assert "batch_search" not in reg_default.eager_tool_names()
-
     reg = ToolRegistry(permission_mode="read_only")
-    register_builtin_tools(reg, [tmp_path], include_batch_search_alias=True)
-    assert "batch_search" in reg.eager_tool_names()
+    register_builtin_tools(reg, [tmp_path])
 
     assert "app.py:1:def   foo_bar():" in (await reg.call("grep", {"pattern": r"def\s+foo_bar", "path": "src"})).output
     dot_out = (await reg.call("grep", {"pattern": r"foo\.bar", "path": "src"})).output
@@ -178,13 +173,6 @@ async def test_grep_glob_and_batch_search_alias(tmp_path: Path) -> None:
     trunc_out = (await reg.call("grep", {"pattern": "NEEDLE_", "path": "src"})).output
     assert "truncated output" in trunc_out.lower()
     assert len(trunc_out.split("\n... [truncated output:", 1)[0].encode("utf-8")) <= MAX_SEARCH_BYTES
-
-    batch = await reg.call("batch_search", {"queries": [r"re:value\s*=\s*\d+ in:src glob:*.md", "text:A.B[0] in:src -i", "glob:*.md in:src", "git:status --short"]})
-    assert not batch.is_error and "notes.md:1:value = 42" in batch.output and "app.py:2:" in batch.output
-    assert "=== Query: git:status --short ===" in batch.output
-
-    bad_git = await reg.call("batch_search", {"queries": ["git:branch -D main"]})
-    assert bad_git.is_error and "disallowed" in bad_git.output.lower()
 
 
 @pytest.mark.parametrize(
@@ -326,7 +314,7 @@ async def test_windows_git_bash_resolution_and_bash_env(tmp_path: Path, monkeypa
     monkeypatch.setattr(builtins_mod.shutil, "which", lambda cmd: wsl_path if cmd == "bash" else None)
     monkeypatch.setattr(builtins_mod.os.path, "isfile", lambda _p: False)
     monkeypatch.setattr(Path, "is_file", lambda _self: False)
-    assert _resolve_windows_bash() is None
+    assert resolve_windows_bash() is None
 
     monkeypatch.setattr(builtins_mod.os, "name", "nt")
     reg_no_bash = ToolRegistry(permission_mode="coding")
@@ -336,7 +324,7 @@ async def test_windows_git_bash_resolution_and_bash_env(tmp_path: Path, monkeypa
 
     monkeypatch.undo()
     if os.name == "nt":
-        resolved = _resolve_windows_bash()
+        resolved = resolve_windows_bash()
         assert resolved is not None and not _is_wsl_bash_shim(resolved)
         reg_v = ToolRegistry(permission_mode="coding")
         register_builtin_tools(reg_v, [tmp_path])
@@ -387,10 +375,10 @@ async def test_git_ceiling_registry_containment_and_invoker_isolation(tmp_path: 
         assert validate_readonly_git_argv(ok_argv) == ok_argv
 
     reg_sub = ToolRegistry(permission_mode="read_only")
-    register_builtin_tools(reg_sub, [ws], include_batch_search_alias=True)
+    register_builtin_tools(reg_sub, [ws])
     assert "alpha" not in (await reg_sub.call("bash", {"command": "git show HEAD:hello.txt"})).output
     assert "work tree" in (await reg_sub.call("bash", {"command": "git diff"})).output.lower()
-    assert "outside allowed roots" in (await reg_sub.call("batch_search", {"queries": ["glob:*.py in:../outside"]})).output.lower()
+    assert "outside allowed roots" in (await reg_sub.call("glob", {"pattern": "*.py", "path": "../outside"})).output.lower()
 
     reg_sub.register(ToolSpec(name="bad_json", description="x", parameters={"type": "object", "properties": {}}, handler=lambda: object(), allowed_modes=frozenset({"read_only"})))
     res_bad = await reg_sub.call("bad_json", {})
@@ -417,7 +405,7 @@ async def test_read_file_streaming_capture_caps_and_builtins_hardening(tmp_path:
     (tmp_path / "minified.txt").write_bytes(b"X" * 100_000 + b"\nLINE2\nLINE3\nLINE4\nLINE5\n")
     tracker = ProcessTracker()
     reg = ToolRegistry(permission_mode="read_only")
-    register_builtin_tools(reg, [tmp_path], include_batch_search_alias=True, process_tracker=tracker)
+    register_builtin_tools(reg, [tmp_path], process_tracker=tracker)
 
     out_slice = (await reg.call("read_file", {"path": "stream.txt", "start_line": 5, "end_line": 8})).output
     assert "5: L5" in out_slice and "8: L8" in out_slice and "4: L4" not in out_slice
@@ -445,10 +433,7 @@ async def test_read_file_streaming_capture_caps_and_builtins_hardening(tmp_path:
 
     assert reg._tools["grep"].parameters["properties"]["max_bytes"]["maximum"] == MAX_SEARCH_BYTES
     assert reg._tools["glob"].parameters["properties"]["max_bytes"]["maximum"] == MAX_SEARCH_BYTES
-    assert reg._tools["batch_search"].parameters["properties"]["maxBytes"]["maximum"] == MAX_SEARCH_BYTES
-    assert reg._tools["batch_search"].parameters["properties"]["queries"]["maxItems"] == 32
     assert (await reg.call("grep", {"pattern": "x", "max_bytes": MAX_SEARCH_BYTES + 1})).is_error
-    assert (await reg.call("batch_search", {"queries": [f"text:q{i}" for i in range(33)]})).is_error
 
     gc_script = "import subprocess, sys; sys.stdout.write('hi\\n'); sys.stdout.flush(); p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2.5)']); print(p.pid, file=sys.stderr, flush=True)"
     t0 = time.monotonic()
@@ -489,9 +474,6 @@ async def test_read_file_streaming_capture_caps_and_builtins_hardening(tmp_path:
     monkeypatch.setattr(builtins_mod, "_run_subprocess_async", _fake_subproc_neg)
     r_neg = await reg.call("grep", {"pattern": "alpha"})
     assert r_neg.is_error and "-9" in r_neg.output
-    tracker.kill_all()
-    r_cancel = await reg.call("batch_search", {"queries": ["text:alpha", "text:beta"]})
-    assert r_cancel.is_error and "cancel" in r_cancel.output.lower()
 
 
 async def test_mcp_bridge_lazy_unregister_and_timeout_primitive(tmp_path: Path) -> None:

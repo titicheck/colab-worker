@@ -120,9 +120,9 @@ select_profile_env() {
   compute_cap="$(echo "$gpu_line" | cut -d',' -f2 | tr -d ' ')"
 
   # Strict 3-row (compute_cap x min_vram) binding table:
-  #   cc >= 10.0 & vram >= 75000      -> g4-96g.env  (sm120)
-  #   9.0 <= cc < 10.0 & vram >= 75000 -> h100-80g.env (sm90)
-  #   8.0 <= cc < 9.0 & vram >= 36000  -> a100-40g.env (sm80, covers A100 40GB & 80GB)
+  #   cc >= 10.0 & vram >= 75000       -> sm120-96g.env (sm120)
+  #   9.0 <= cc < 10.0 & vram >= 75000 -> sm90-80g.env  (sm90)
+  #   8.0 <= cc < 9.0 & vram >= 36000  -> sm80-40g.env  (sm80, covers A100 40GB & 80GB)
   #   otherwise                        -> fail-fast error requiring explicit PROFILE_ENV
   tier="$(
     "${CW_PYTHON:-python3}" - "$compute_cap" "$vram_mib" <<'PY'
@@ -135,11 +135,11 @@ except Exception:
     sys.exit(1)
 
 if cc >= 10.0 and vram >= 75000:
-    print("g4-96g.env")
+    print("sm120-96g.env")
 elif 9.0 <= cc < 10.0 and vram >= 75000:
-    print("h100-80g.env")
+    print("sm90-80g.env")
 elif 8.0 <= cc < 9.0 and vram >= 36000:
-    print("a100-40g.env")
+    print("sm80-40g.env")
 else:
     sys.exit(1)
 PY
