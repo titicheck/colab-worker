@@ -12,14 +12,14 @@ Configure once per Tailscale account (survives new machines and ephemeral GPU ch
 
 ### 1.1 Access Controls (`Access controls -> JSON editor`)
 
-Group GPU nodes by **deployed model / quantization version** so `--tailscale-tag` routes across interchangeable backends:
+Use **double-tagging** so access control and model-pool routing stay cleanly separated: `tag:cw-worker` serves as the base worker role (OAuth issuance + `ssh.dst` isolation), while each **model / quantization pool tag** (`tag:qwen4-...`) drives `--tailscale-tag` backend routing:
 
 ```json
 {
   "tagOwners": {
-    "tag:cw-issuer":         ["autogroup:admin"],
-    "tag:qwen4-35b-a3b-fp8": ["autogroup:admin", "tag:cw-issuer"],
-    "tag:qwen4-35b-a3b-awq": ["autogroup:admin", "tag:cw-issuer"]
+    "tag:cw-worker":         ["autogroup:admin", "tag:cw-worker"],
+    "tag:qwen4-35b-a3b-fp8": ["autogroup:admin", "tag:cw-worker"],
+    "tag:qwen4-35b-a3b-awq": ["autogroup:admin", "tag:cw-worker"]
   },
   "grants": [
     // Personal devices (and optional home LAN subnet if your subnet router forwards LAN -> Tailscale
@@ -39,18 +39,18 @@ Group GPU nodes by **deployed model / quantization version** so `--tailscale-tag
       "users":  ["autogroup:nonroot", "root"]
     },
     // MUST be "accept" (NOT "check"): SshRemoteTransport uses -o BatchMode=yes for non-interactive plane="remote".
-    // Using "autogroup:tagged" covers every tagged GPU pool without editing ssh rules per new model.
+    // Scoped strictly to "tag:cw-worker" so unrelated tagged servers (e.g. NAS/VPS) stay isolated from GPU SSH rules.
     {
       "action": "accept",
       "src":    ["autogroup:member"],
-      "dst":    ["autogroup:tagged"],
+      "dst":    ["tag:cw-worker"],
       "users":  ["root", "autogroup:nonroot"]
     }
   ]
 }
 ```
 
-- **Why `tag:cw-issuer` + `autogroup:tagged`**: Tailscale requires an OAuth client secret's requested `--advertise-tags` to be owned by (or identical to) the tag bound on that OAuth credential—binding multiple peer tags directly on the credential causes HTTP 400 when requesting a single subset tag. Bind the OAuth client secret **only** to `tag:cw-issuer`, list `"tag:cw-issuer"` in each pool's `tagOwners`, and use `"dst": ["autogroup:tagged"]` in `ssh` so adding a new model pool requires only one line in `tagOwners` (never rotating `TS_AUTHKEY`).
+- **Why self-owning `tag:cw-worker` + double-tagging**: When registering a node with multiple tags via an OAuth client secret, Tailscale requires every requested tag in `--advertise-tags` to be directly owned by the tag bound on that OAuth credential. Making `tag:cw-worker` self-owning (`["autogroup:admin", "tag:cw-worker"]`) and listing `"tag:cw-worker"` in each pool's `tagOwners` lets one OAuth secret bound **only** to `tag:cw-worker` issue `TS_TAGS="tag:cw-worker,tag:<pool>"`: `tag:cw-worker` scopes `ssh.dst` cleanly away from unrelated tagged machines, while `tag:<pool>` drives `--tailscale-tag` routing. Adding a new model pool requires only one line in `tagOwners` (never rotating `TS_AUTHKEY` or editing `ssh`).
 - **Subnet router note**: If you run a LAN subnet router (e.g. OpenWrt) that forwards `192.168.1.0/24 -> tailscale0` without outbound SNAT, include `"192.168.1.0/24"` in `grants[0].src`.
 - **Non-root Linux VMs**: Pass `--tailscale-user <user>` (or `COLAB_WORKER_TAILSCALE_USER`) on the local client when the remote VM runs under a non-root account.
 
@@ -60,8 +60,8 @@ Group GPU nodes by **deployed model / quantization version** so `--tailscale-tag
 
 | Format | Where to Generate | Expiry | Notes |
 | --- | --- | --- | --- |
-| **Permanent OAuth Client Secret** (`tskey-client-...`, **recommended**) | `Settings -> Trust credentials -> OAuth -> Scopes: Custom -> Keys -> Auth Keys: Write` + select **only `tag:cw-issuer`** | **Never expires** (until revoked) | One secret issues any pool tag owned by `tag:cw-issuer`. Pass `TS_TAGS=tag:<pool>` when running `server/tailscale_up.sh`; the script automatically appends `?ephemeral=true&preauthorized=true`. |
-| **Reusable Ephemeral Auth Key** (`tskey-auth-...`) | `Settings -> Keys -> Generate auth key` (check **Reusable**, **Ephemeral**, **Pre-authorized**, **Tags**) | Max **90 days** | Tag is baked into the key; `TS_TAGS` is optional. |
+| **Permanent OAuth Client Secret** (`tskey-client-...`, **recommended**) | `Settings -> Trust credentials -> OAuth -> Scopes: Custom -> Keys -> Auth Keys: Write` + select **only `tag:cw-worker`** | **Never expires** (until revoked) | One secret issues `tag:cw-worker` plus any pool tag owned by `tag:cw-worker`. Pass `TS_TAGS="tag:cw-worker,tag:<pool>"` when running `server/tailscale_up.sh`; the script automatically appends `?ephemeral=true&preauthorized=true`. |
+| **Reusable Ephemeral Auth Key** (`tskey-auth-...`) | `Settings -> Keys -> Generate auth key` (check **Reusable**, **Ephemeral**, **Pre-authorized**, **Tags**: `tag:cw-worker` + `tag:<pool>`) | Max **90 days** | Tags are baked into the key; `TS_TAGS` is optional. |
 
 - **Ephemeral node lifecycle**: If a cloud container is killed abruptly without running `tailscale logout`, the node goes offline immediately (`Online=False`) and Tailscale automatically garbage-collects it after ~30–60 minutes. `discover_tailscale_peers()` filters strictly on `Online == True`, so offline entries never affect routing. Run `tailscale logout` before manual teardown to remove the entry immediately.
 
@@ -101,7 +101,7 @@ Persistent machines use `systemd` and survive reboots automatically — do **not
 
 ```bash
 curl -fsSL https://tailscale.com/install.sh | sh
-sudo tailscale up --ssh --advertise-tags=tag:qwen4-35b-a3b-fp8
+sudo tailscale up --ssh --advertise-tags=tag:cw-worker,tag:qwen4-35b-a3b-fp8
 ```
 
 Bind `ops/proxy.py` (or raw vLLM `:8000`) directly to the Tailscale interface IP:
@@ -131,8 +131,8 @@ Ordered for fast-fail and zero premature routing:
    - On PEP 668 / virtualenv hosts where `colab-worker` lives in a venv instead of system `python3`, pass `--remote-python /path/to/venv/bin/python` (or `COLAB_WORKER_REMOTE_PYTHON`) on the local control host.
 3. **Join Tailscale via `server/tailscale_up.sh`**: Relay `TS_AUTHKEY` ephemerally from your local host (never write it to Git or persistent config). Safe to run before vLLM starts because `probe_ready_endpoints()` gates routing strictly on `/v1/models` returning a loaded model.
    ```bash
-   # OAuth tskey-client-... requires TS_TAGS; 90-day tskey-auth-... carries tags in the key itself.
-   TS_AUTHKEY="<relayed-from-local-env>" TS_TAGS="tag:qwen4-35b-a3b-fp8" bash server/tailscale_up.sh
+   # OAuth tskey-client-... requires TS_TAGS (base role + model pool); 90-day tskey-auth-... carries tags in the key itself.
+   TS_AUTHKEY="<relayed-from-local-env>" TS_TAGS="tag:cw-worker,tag:qwen4-35b-a3b-fp8" bash server/tailscale_up.sh
    source /tmp/cw_tailscale.env
    ```
    - Emits `CW_TS_MODE` (`kernel` or `userspace`), `CW_TS_IP`, `CW_BIND_HOST` (`$CW_TS_IP` for kernel TUN; `127.0.0.1` for userspace containers), and `CW_TS_TAGS`.

@@ -77,7 +77,7 @@ See [docs/deployment.md](docs/deployment.md) for the complete Tailscale mesh, OA
 - **Phase 1 (done)**: `profiles/`, `server/`, complete `core/` (including `tools/registry.py`, `builtins.py`, `mcp_bridge.py`), `mechanisms/` (`dispatch.py`, `workflow.py`), `interfaces/cli.py`, and offline test suite.
 - **v0.3 / Phase 2A (done)**: Unified `local` and `remote` Execution Planes — `mechanisms/jobs.py` (`JobRuntime`), `ops/proxy.py` (pure ASGI `InferenceProxy` with optional `--no-auth` + CIDR bind guard), `ops/remote_jobs.py`, native gzip/Bearer/`last_data_at` fixes, 2-tier `Permission Mode` (`read_only`/`coding`), and `cw jobs` CLI.
 - **v0.4 (done)**: Provider-neutral decoupling & SM profile cleanup, `ops/ssh_transport.py`, `ops/tailscale.py` (read-only `/metrics` 4-tier routing), shared `interfaces/_endpoint.py`, and `interfaces/mcp_server.py` (thin async MCP 2.x server). Cloud GPU provisioning and teardown stay strictly external to `colab-worker`.
-- **v0.5 (done)**: Ephemeral dual-mode `server/tailscale_up.sh` (Auth Key + OAuth `tag:cw-issuer`), `docs/deployment.md`, live-calibrated `:8081` default proxy/probe port, Windows OpenSSH `os.devnull` KnownHosts fix, `5.0s` probe timeout, MCP `ToolAnnotations`, and live gateway + Colab T4 full-chain acceptance.
+- **v0.5 (done)**: Ephemeral dual-mode `server/tailscale_up.sh` (Auth Key + self-owning `tag:cw-worker` OAuth double-tagging), `docs/deployment.md`, live-calibrated `:8081` default proxy/probe port, Windows OpenSSH `os.devnull` KnownHosts fix, `5.0s` probe timeout, MCP `ToolAnnotations`, and live gateway + Colab T4 full-chain acceptance.
 
 ## Documentation
 
