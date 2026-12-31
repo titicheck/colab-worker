@@ -880,7 +880,7 @@ def _add_remote_flags(parser: argparse.ArgumentParser) -> None:
 def _add_endpoint_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--tailscale-tag", default=None)
-    parser.add_argument("--tailscale-port", type=int, default=8080)
+    parser.add_argument("--tailscale-port", type=int, default=None)
     parser.add_argument("--tailscale-user", default="root")
     _add_remote_flags(parser)
 

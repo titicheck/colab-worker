@@ -18,6 +18,7 @@ from conftest import write_json
 from colab_worker.interfaces._endpoint import EndpointConfig, EndpointResolver
 from colab_worker.mechanisms import JobRuntime
 from colab_worker.ops.tailscale import (
+    DEFAULT_TAILSCALE_PORT,
     EndpointProbeResult,
     TailscaleEndpoint,
     discover_tailscale_peers,
@@ -324,3 +325,33 @@ async def test_endpoint_resolver_precedence_and_affinity_resume(tmp_path: Path) 
     ready_set = [ep_2]
     await resolver.resume_job(rt, "aff1", "failover", run_root=run_root)
     assert resumed_targets[-1] == ("root@100.64.0.2", "/opt/py")
+
+
+async def test_tailscale_calibrated_defaults_d5_and_d7(tmp_path: Path) -> None:
+    import inspect
+
+    assert DEFAULT_TAILSCALE_PORT == 8081
+    assert EndpointConfig().tailscale_port == 8081
+    assert EndpointResolver().probe_timeout_s == 5.0
+    assert inspect.signature(probe_ready_endpoints).parameters["timeout_s"].default == 5.0
+
+    payload = {
+        "Peer": {
+            "p1": {
+                "HostName": "gpu-a",
+                "Online": True,
+                "Tags": ["tag:vllm"],
+                "TailscaleIPs": ["100.64.0.10"],
+            },
+            "p2": {
+                "HostName": "gpu-b",
+                "Online": True,
+                "Tags": ["tag:vllm"],
+                "TailscaleIPs": ["fd7a:115c:a1e0::2"],
+            },
+        }
+    }
+    shim = _make_ts_shim(tmp_path, payload)
+    eps = await discover_tailscale_peers("vllm", tailscale_bin=str(shim))
+    assert eps[0].base_url == f"http://{eps[0].ip}:8081/v1"
+    assert eps[1].base_url == f"http://[{eps[1].ip}]:8081/v1"

@@ -13,6 +13,7 @@ from typing import Any
 from colab_worker.core.worker import MetricsSnapshot, normalize_backend_origin, parse_vllm_metrics
 from colab_worker.mechanisms.jobs import JobHandle, JobRuntime, PlaneMode
 from colab_worker.ops.tailscale import (
+    DEFAULT_TAILSCALE_PORT,
     EndpointProbeResult,
     TailscaleEndpoint,
     discover_tailscale_peers,
@@ -20,9 +21,9 @@ from colab_worker.ops.tailscale import (
 )
 
 _DEFAULT_CACHE_TTL_S = 5.0  # [UNVERIFIED]
-_DEFAULT_PROBE_TIMEOUT_S = 2.0  # [UNVERIFIED]
+_DEFAULT_PROBE_TIMEOUT_S = 5.0  # [VERIFIED]
 _DEFAULT_DISCOVER_TIMEOUT_S = 10.0  # [UNVERIFIED]
-_DEFAULT_TAILSCALE_PORT = 8080
+_DEFAULT_TAILSCALE_PORT = DEFAULT_TAILSCALE_PORT
 _DEFAULT_TAILSCALE_USER = "root"
 
 __all__ = [
@@ -167,7 +168,7 @@ class EndpointResolver:
         config: EndpointConfig | None = None,
         *,
         cache_ttl_s: float = _DEFAULT_CACHE_TTL_S,  # [UNVERIFIED]
-        probe_timeout_s: float = _DEFAULT_PROBE_TIMEOUT_S,  # [UNVERIFIED]
+        probe_timeout_s: float = _DEFAULT_PROBE_TIMEOUT_S,  # [VERIFIED]
         discover_timeout_s: float = _DEFAULT_DISCOVER_TIMEOUT_S,  # [UNVERIFIED]
         discover_fn: Callable[..., Awaitable[list[TailscaleEndpoint]]] | None = None,
         probe_fn: Callable[..., Awaitable[list[EndpointProbeResult]]] | None = None,

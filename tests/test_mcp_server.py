@@ -332,6 +332,30 @@ def test_zero_backend_cold_start_and_exact_10_tool_schema(tmp_path: Path) -> Non
             assert not any(n.startswith("server_") for n in names)
             assert "wait" not in names
 
+            # Verify explicit MCP ToolAnnotations for read/write/destructive gateway routing
+            by_name = {tool.name: tool for tool in tools_resp.tools}
+            expected_annotations = {
+                "list_presets": (True, False, True, False),
+                "list_backends": (True, False, True, True),
+                "job_list": (True, False, True, False),
+                "job_status": (True, False, True, True),
+                "job_result": (True, False, True, True),
+                "submit_job": (False, False, False, True),
+                "run_workflow": (False, False, False, True),
+                "resume_job": (False, False, False, True),
+                "cancel_job": (False, True, True, True),
+                "cleanup_job": (False, True, True, False),
+            }
+            for tname, exp_tuple in expected_annotations.items():
+                ann = by_name[tname].annotations
+                assert ann is not None, f"Missing ToolAnnotations on {tname}"
+                assert (
+                    ann.read_only_hint,
+                    ann.destructive_hint,
+                    ann.idempotent_hint,
+                    ann.open_world_hint,
+                ) == exp_tuple, f"Unexpected ToolAnnotations on {tname}: {ann}"
+
             submit_tool = next(t for t in tools_resp.tools if t.name == "submit_job")
             props = submit_tool.input_schema.get("properties", {})
             assert "system_prompt" not in props

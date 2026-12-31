@@ -17,11 +17,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SERVER_DIR = REPO_ROOT / "server"
 SERVE_SH = SERVER_DIR / "serve_vllm.sh"
 CACHE_SH = SERVER_DIR / "cache_sync.sh"
+TAILSCALE_SH = SERVER_DIR / "tailscale_up.sh"
 
 
 def test_server_scripts_lf_syntax_and_hatchling_two_file_layout() -> None:
     assert b"\r" not in SERVE_SH.read_bytes()
     assert b"\r" not in CACHE_SH.read_bytes()
+    assert b"\r" not in TAILSCALE_SH.read_bytes()
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["build-system"]["build-backend"] == "hatchling.build"
@@ -52,11 +54,12 @@ def test_server_scripts_lf_syntax_and_hatchling_two_file_layout() -> None:
         "profiles/qwen4-35b-a3b/sm90-80g.env",
         "server/cache_sync.sh",
         "server/serve_vllm.sh",
+        "server/tailscale_up.sh",
     ]
 
     bash_bin = require_bash()
     syntax = subprocess.run(
-        [bash_bin, "-n", SERVE_SH.as_posix(), CACHE_SH.as_posix()],
+        [bash_bin, "-n", SERVE_SH.as_posix(), CACHE_SH.as_posix(), TAILSCALE_SH.as_posix()],
         capture_output=True,
         text=True,
         encoding="utf-8",

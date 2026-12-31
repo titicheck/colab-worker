@@ -26,8 +26,10 @@ _MAX_METRICS_TOTAL_BYTES = 4 * 1024 * 1024
 _MAX_METRICS_LINE_BYTES = 64 * 1024
 _MAX_RETAINED_METRICS_BYTES = 256 * 1024
 _TERMINATE_GRACE_S = 2.0  # [UNVERIFIED]
+DEFAULT_TAILSCALE_PORT = 8081
 
 __all__ = [
+    "DEFAULT_TAILSCALE_PORT",
     "EndpointProbeResult",
     "TailscaleEndpoint",
     "discover_tailscale_peers",
@@ -139,7 +141,7 @@ async def discover_tailscale_peers(
     tag: str,
     *,
     tailscale_bin: str | None = None,
-    port: int = 8080,
+    port: int = DEFAULT_TAILSCALE_PORT,
     ssh_user: str = "root",
     timeout_s: float = 10.0,  # [UNVERIFIED]
 ) -> list[TailscaleEndpoint]:
@@ -333,7 +335,7 @@ async def _probe_one(
 async def probe_ready_endpoints(
     endpoints: Sequence[TailscaleEndpoint],
     *,
-    timeout_s: float = 2.0,  # [UNVERIFIED]
+    timeout_s: float = 5.0,  # [VERIFIED] (1.14-1.38s warm / 753ms cold DERP cross-Pacific RTT)
     api_key: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> list[EndpointProbeResult]:

@@ -853,7 +853,7 @@ def test_proxy_cli_default_token_env_and_no_auth_uvicorn_args(
     assert "CW_PROXY_TOKEN" in capsys.readouterr().err
 
     monkeypatch.setenv("CW_PROXY_TOKEN", "tok-123")
-    assert proxy_mod._main(["--host", "[::1]", "--port", "8081"]) == 0
+    assert proxy_mod._main(["--host", "[::1]"]) == 0
     assert proxy_mod._main(["--no-auth", "--host", "100.64.0.10", "--port", "8082"]) == 0
     assert calls == [("::1", 8081), ("100.64.0.10", 8082)]
 

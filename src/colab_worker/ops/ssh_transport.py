@@ -184,16 +184,16 @@ class SshRemoteTransport:
             "-e",
             "none",
         ]
-        # Stateless dual-stack Tailscale HostKey policy (F3-04 Option A).
+        # Stateless dual-stack Tailscale HostKey policy (D6: os.devnull works on Windows OpenSSH 9.5p2 and POSIX).
         if _is_tailscale_ssh_target(self.ssh_target):
             opts.extend(
                 [
                     "-o",
                     "StrictHostKeyChecking=no",
                     "-o",
-                    "UserKnownHostsFile=none",
+                    f"UserKnownHostsFile={os.devnull}",
                     "-o",
-                    "GlobalKnownHostsFile=none",
+                    f"GlobalKnownHostsFile={os.devnull}",
                 ]
             )
 

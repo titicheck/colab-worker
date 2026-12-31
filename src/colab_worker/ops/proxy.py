@@ -1,7 +1,7 @@
 """Pure ASGI HTTP reverse proxy for local vLLM backends (gzip inflate, SSE keepalive, optional Bearer auth).
 
 Strictly Layer 1 (zero imports from ``core/``, ``mechanisms/``, or ``interfaces/``).
-Deployed in front of local ``vLLM :8000`` (default ``:8080``) for ``plane="local"``:
+Deployed in front of local ``vLLM :8000`` (default ``:8081``) for ``plane="local"``:
 lossless streaming gzip inflate, 20s SSE keepalive, and either strict Bearer auth
 (default for untrusted ingress) or explicit ``--no-auth`` (private mesh / loopback).
 """
@@ -1067,7 +1067,7 @@ def _main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--upstream", default="http://127.0.0.1:8000")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--port", type=int, default=8081)
     parser.add_argument("--token-env", default="CW_PROXY_TOKEN")
     parser.add_argument(
         "--no-auth",

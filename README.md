@@ -16,8 +16,8 @@ Layer 2 · Execution Core core/         worker.py (single model/task-agnostic en
                                        tools/ (registry.py | builtins.py | mcp_bridge.py)
                               │
 Layer 1 · Infra & Config profiles/     declarative <model>/{presets.json, <gpu>.env}
-                         server/       serve_vllm.sh (uv + rg) | cache_sync.sh (Releases)
-                         ops/          decoupled Runtime Server lifecycle & nohup jobs
+                         server/       serve_vllm.sh | cache_sync.sh | tailscale_up.sh
+                         ops/          proxy.py | ssh_transport.py | tailscale.py | remote_jobs.py
 ```
 
 Key design properties:
@@ -41,15 +41,16 @@ colab-worker/
 │       ├── sm80-40g.env             # [VERIFIED] SM80 40GB AWQ-W4A16 profile (covers A100 40GB & 80GB)
 │       ├── sm90-80g.env             # [UNVERIFIED] SM90 80GB FP8 profile
 │       └── sm120-96g.env            # [VERIFIED] SM120 96GB FP8 + NVFP4 KV (GPU_MEM_UTIL=auto)
-├── server/                          # serve_vllm.sh, cache_sync.sh (Release compile caches)
+├── server/                          # serve_vllm.sh, cache_sync.sh (Release caches), tailscale_up.sh
 ├── src/colab_worker/
 │   ├── __main__.py                  # python -m colab_worker entry point
 │   ├── core/                        # client, context, schema, trajectory, worker, tools/
 │   ├── mechanisms/                  # dispatch.py, workflow.py, jobs.py (JobRuntime)
-│   ├── ops/                         # proxy.py, remote_jobs.py, remote_entry.py; planned: ssh_transport.py, tailscale.py
-│   └── interfaces/                  # cli.py (cw presets/run/workflow/jobs/cache); planned: mcp_server.py
+│   ├── ops/                         # proxy.py (:8081), ssh_transport.py, tailscale.py, remote_jobs.py, remote_entry.py
+│   └── interfaces/                  # _endpoint.py, cli.py (cw presets/run/workflow/jobs/cache/mcp), mcp_server.py
 ├── tests/                           # Zero-CU offline unit + mock OpenAI + workflow + MCP tests
 └── docs/
+    ├── deployment.md                # Tailscale mesh, OAuth/ACL, local host & GPU cold-start guide
     ├── calibration-playbook.md      # Standardized 4-layer calibration SOP (model & GPU onboarding)
     ├── agents/                      # Repository conventions
     ├── adr/                         # Accepted architectural decisions
@@ -64,18 +65,24 @@ cw cache key --profile-env profiles/qwen4-35b-a3b/sm80-40g.env
 cw run --base-url http://127.0.0.1:8000/v1 --target-root . --preset qwen4-high --prompt "Summarize this repo"
 cw workflow --base-url http://127.0.0.1:8000/v1 --target-root . --preset qwen4-high --script-file flow.py
 cw jobs list
+cw run --tailscale-tag tag:qwen4-35b-a3b-fp8 --compress-requests --target-root . --preset qwen4-high --prompt "Summarize this repo"
+cw mcp --transport streamable-http --host 127.0.0.1 --port 8765 --tailscale-tag tag:qwen4-35b-a3b-fp8
 ```
+
+See [docs/deployment.md](docs/deployment.md) for the complete Tailscale mesh, OAuth/ACL, `server/tailscale_up.sh`, and `:8081` proxy deployment guide.
 
 ## Roadmap
 
 - **Phase 0 (done)**: Governance template, `GLOSSARY.md`, ADRs, and Qwen4 calibration research baseline.
 - **Phase 1 (done)**: `profiles/`, `server/`, complete `core/` (including `tools/registry.py`, `builtins.py`, `mcp_bridge.py`), `mechanisms/` (`dispatch.py`, `workflow.py`), `interfaces/cli.py`, and offline test suite.
 - **v0.3 / Phase 2A (done)**: Unified `local` and `remote` Execution Planes — `mechanisms/jobs.py` (`JobRuntime`), `ops/proxy.py` (pure ASGI `InferenceProxy` with optional `--no-auth` + CIDR bind guard), `ops/remote_jobs.py`, native gzip/Bearer/`last_data_at` fixes, 2-tier `Permission Mode` (`read_only`/`coding`), and `cw jobs` CLI.
-- **v0.4 (in progress)**: Wave 1 decoupling & SM profile cleanup (done); planned Waves 2–3 add provider-neutral `ops/ssh_transport.py`, `ops/tailscale.py` (read-only `/metrics` multi-host routing), and `interfaces/mcp_server.py` (thin async MCP 2.x server). Cloud GPU provisioning and teardown stay strictly external to `colab-worker`.
+- **v0.4 (done)**: Provider-neutral decoupling & SM profile cleanup, `ops/ssh_transport.py`, `ops/tailscale.py` (read-only `/metrics` 4-tier routing), shared `interfaces/_endpoint.py`, and `interfaces/mcp_server.py` (thin async MCP 2.x server). Cloud GPU provisioning and teardown stay strictly external to `colab-worker`.
+- **v0.5 (in progress)**: Ephemeral dual-mode `server/tailscale_up.sh` (Auth Key + OAuth), `docs/deployment.md`, live-calibrated `:8081` default proxy/probe port, Windows OpenSSH `os.devnull` KnownHosts fix, `5.0s` probe timeout, and live gateway/T4 acceptance.
 
 ## Documentation
 
 - [GLOSSARY.md](GLOSSARY.md) — Canonical domain vocabulary and avoided synonyms
+- [docs/deployment.md](docs/deployment.md) — End-to-end Tailscale mesh, ACL/OAuth, local control host, persistent VM, and ephemeral cloud GPU cold-start guide
 - [docs/adr/0000-operating-context-and-boundaries.md](docs/adr/0000-operating-context-and-boundaries.md) — Project boundary baseline: single-user operating context, trust/concurrency/failure contracts, external surfaces, and explicit non-goals
 - [docs/adr/0001-layered-architecture-and-mechanisms.md](docs/adr/0001-layered-architecture-and-mechanisms.md) — Four-layer unidirectional architecture and portable Mechanisms
 - [docs/adr/0002-tool-reuse-and-lean-dependencies.md](docs/adr/0002-tool-reuse-and-lean-dependencies.md) — Lean dependencies, tool reuse, Permission Modes, and schema normalization

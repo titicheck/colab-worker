@@ -67,11 +67,11 @@ def test_ssh_target_validation_and_dual_stack_tailscale_hostkey(
     assert _is_tailscale_ssh_target("root@192.168.1.10") is False
     assert _is_tailscale_ssh_target("root@example.com") is False
 
-    # Tailscale target gets =none HostKey overrides; non-Tailscale gets none.
+    # Tailscale target gets os.devnull HostKey overrides; non-Tailscale gets none.
     ts_t = SshRemoteTransport("root@fd7a:115c:a1e0::1", ssh_bin=str(shim))
     assert "StrictHostKeyChecking=no" in ts_t._base_args
-    assert "UserKnownHostsFile=none" in ts_t._base_args
-    assert "GlobalKnownHostsFile=none" in ts_t._base_args
+    assert f"UserKnownHostsFile={os.devnull}" in ts_t._base_args
+    assert f"GlobalKnownHostsFile={os.devnull}" in ts_t._base_args
     assert "BatchMode=yes" in ts_t._base_args
     assert "-T" in ts_t._base_args
     assert "-e" in ts_t._base_args and "none" in ts_t._base_args
@@ -79,8 +79,8 @@ def test_ssh_target_validation_and_dual_stack_tailscale_hostkey(
 
     non_ts = SshRemoteTransport("root@192.168.1.20", ssh_bin=str(shim))
     assert "StrictHostKeyChecking=no" not in non_ts._base_args
-    assert "UserKnownHostsFile=none" not in non_ts._base_args
-    assert "GlobalKnownHostsFile=none" not in non_ts._base_args
+    assert f"UserKnownHostsFile={os.devnull}" not in non_ts._base_args
+    assert f"GlobalKnownHostsFile={os.devnull}" not in non_ts._base_args
     assert "BatchMode=yes" in non_ts._base_args
 
     # Windows disables ControlPath automatically.

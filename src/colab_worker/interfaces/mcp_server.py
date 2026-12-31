@@ -27,6 +27,7 @@ import anyio
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
 
 from colab_worker.core.client import ProfileRegistry
 from colab_worker.core.tools.builtins import ShellMode
@@ -48,7 +49,7 @@ TransportMode = Literal["stdio", "streamable-http"]
 _DEFAULT_HOST = "127.0.0.1"
 _DEFAULT_PORT = 8765
 _DEFAULT_PATH = "/mcp"
-_DEFAULT_SHUTDOWN_TIMEOUT_S = 15.0  # [UNVERIFIED]
+_DEFAULT_SHUTDOWN_TIMEOUT_S = 15.0  # [VERIFIED] (0.187s idle graceful lifespan teardown on Windows)
 _LOOPBACK_LITERALS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _DOMAIN_ERRORS = (ValueError, FileNotFoundError, RuntimeError, TimeoutError)
 
@@ -234,7 +235,7 @@ def create_mcp_server(
                 try:
                     await asyncio.wait_for(
                         active_runtime.aclose(),
-                        timeout=_DEFAULT_SHUTDOWN_TIMEOUT_S,  # [UNVERIFIED]
+                        timeout=_DEFAULT_SHUTDOWN_TIMEOUT_S,  # [VERIFIED]
                     )
                 except BaseException:
                     pass
@@ -249,14 +250,28 @@ def create_mcp_server(
         lifespan=_lifespan,
     )
 
-    @server.tool()
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
     async def list_presets() -> dict[str, Any]:
         """List registered black-box Preset names available for dispatch."""
         return _call_sync_with_tool_errors(
             lambda: {"presets": ProfileRegistry(profiles_dir=cfg.profiles_dir).list_presets()}
         )
 
-    @server.tool()
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
     async def list_backends(service_tag: str | None = None) -> dict[str, Any]:
         """Run a side-effect-free live probe of candidate backends without mutating router state."""
 
@@ -344,14 +359,28 @@ def create_mcp_server(
 
         return await _call_with_tool_errors(_run)
 
-    @server.tool()
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
     async def job_list(run_root: str | None = None) -> dict[str, Any]:
         """List persisted jobs under ``run_root`` (newest first)."""
         return _call_sync_with_tool_errors(
             lambda: {"jobs": active_runtime.list_jobs(run_root=run_root)}
         )
 
-    @server.tool()
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
     async def submit_job(
         prompt: str,
         preset: str,
@@ -412,7 +441,14 @@ def create_mcp_server(
 
         return await _call_with_tool_errors(_run)
 
-    @server.tool()
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
     async def run_workflow(
         preset: str,
         target_root: str,
@@ -475,14 +511,28 @@ def create_mcp_server(
 
         return await _call_with_tool_errors(_run)
 
-    @server.tool()
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
     async def job_status(job_id: str, run_root: str | None = None) -> dict[str, Any]:
         """Return current job status (non-blocking remote liveness sync + auto-pull on DEAD)."""
         return await _call_with_tool_errors(
             lambda: active_runtime.sync_status(job_id, run_root=run_root)
         )
 
-    @server.tool()
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
     async def job_result(job_id: str, run_root: str | None = None) -> dict[str, Any]:
         """Read terminal ``result.json`` and artifact paths, or return a non-blocking running status."""
 
@@ -511,7 +561,14 @@ def create_mcp_server(
 
         return await _call_with_tool_errors(_run)
 
-    @server.tool()
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
     async def resume_job(
         job_id: str,
         prompt: str,
@@ -544,14 +601,28 @@ def create_mcp_server(
 
         return await _call_with_tool_errors(_run)
 
-    @server.tool()
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
     async def cancel_job(job_id: str, run_root: str | None = None) -> dict[str, Any]:
         """Cancel an active ``local`` or pinned ``remote`` job."""
         return await _call_with_tool_errors(
             lambda: active_runtime.cancel(job_id, run_root=run_root)
         )
 
-    @server.tool()
+    @server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=True,
+            open_world_hint=False,
+        )
+    )
     async def cleanup_job(
         job_id: str,
         run_root: str | None = None,
