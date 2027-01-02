@@ -1,5 +1,8 @@
-# Local tickets, scratch artifacts, and session state
-.scratch/
+# Local tickets, scratch artifacts, and session state (keep frozen research archive Git-tracked)
+.scratch/*
+!.scratch/archive/
+.scratch/archive/*
+!.scratch/archive/research/
 
 # Python environments and caches
 .venv/

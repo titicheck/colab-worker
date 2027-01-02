@@ -91,7 +91,7 @@ Run **once** whenever `core/context.py` compaction logic changes—not per new m
 
 - **L3 Guardrails**: Do **not** run parameter sweeps on timeouts, retry counts, `max_turns`, loop-guard windows, bash/read/search output caps, `lazy_threshold`, or `HEALTH_TIMEOUT_S`. Keep generous fail-safe margins and widen only when real workloads expose a false kill.
 - **Explicit GPU Lifecycle Verification**: Cloud GPU provisioning and teardown live outside `colab-worker`. Obtain explicit user confirmation before launching or shutting down billable cloud GPUs, and after every live session verify explicit teardown (no running assignments or lingering burn) in the provider console or tooling before closing.
-- **Zero-Leak Hygiene**: Before committing, verify pure LF line endings (`CR=0`) and scan all tracked files to guarantee zero account names, emails, personal local paths, endpoint IDs, tunnel URLs, PATs, bearer tokens, or `.scratch/` files enter Git.
+- **Zero-Leak Hygiene**: Before committing, verify pure LF line endings (`CR=0`) and scan all tracked files to guarantee zero account names, emails, personal local paths, endpoint IDs, tunnel URLs, PATs, bearer tokens, or non-archive `.scratch/` files enter Git.
 - **Single Source of Truth**: Record all raw measurements, negative results, and calibration dates in `docs/research/NN-<slug>.md`, then reference those sections from profiles and PRs instead of copying numbers.
 
 ### 5.1 Calibration Run Checklist
